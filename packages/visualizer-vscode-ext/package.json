@@ -117,6 +117,11 @@
         "command": "sf.metadata.viz.showVisualizerFromEditorTitle",
         "title": "Visualize",
         "category": "Visualization"
+      },
+      {
+        "command": "sf.metadata.viz.showDecoratedVisualizer",
+        "title": "Show decorated visualizer",
+        "category": "Visualization"
       }
     ],
     "menus": {
@@ -135,6 +140,10 @@
         },
         {
           "command": "sf.metadata.viz.showVisualizerFromEditorTitle",
+          "when": "false"
+        },
+        {
+          "command": "sf.metadata.viz.showDecoratedVisualizer",
           "when": "false"
         }
       ],

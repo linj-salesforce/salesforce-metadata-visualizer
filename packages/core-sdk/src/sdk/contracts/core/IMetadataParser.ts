@@ -57,6 +57,24 @@ export interface IMetadataParser<TData> {
   validate?(data: TData): ValidationResult;
 
   /**
+   * Check a host-supplied Decoration against the parsed data.
+   *
+   * Optional hook for File renders. The framework calls it in the host process
+   * after {@link parse} and {@link validate} succeed, and only when the host
+   * supplied a Decoration. It receives a detached copy of the Decoration and the
+   * parsed data. Its return value is what the plugin UI receives in
+   * `PluginDataResponse.decoration`. Throw to reject the Decoration: the file
+   * still renders, without it.
+   *
+   * A plugin without this hook never shows Decorations.
+   *
+   * @param raw - The Decoration from the host (shape defined and checked by the plugin)
+   * @param data - Data returned by `parse()`
+   * @returns The Decoration the plugin UI receives (or a promise of it)
+   */
+  parseDecoration?(raw: unknown, data: TData): unknown | Promise<unknown>;
+
+  /**
    * Get visualization-dependent file paths
    *
    * Optional hook that returns additional file paths whose changes should trigger

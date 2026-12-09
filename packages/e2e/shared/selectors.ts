@@ -35,3 +35,7 @@ export const webPluginFrame = (page: Page): FrameLocator => page.frameLocator(WE
  */
 export const drawn = (frame: FrameLocator, text: string) =>
   frame.locator(PLUGIN_ROOT).getByText(text, { exact: true }).first();
+
+/** The flow view's raw JSON block, present only on a Decorated render. */
+export const flowDecorationBlock = (frame: FrameLocator) =>
+  frame.locator(PLUGIN_ROOT).locator('[data-testid="flow-decoration-debug"]');
