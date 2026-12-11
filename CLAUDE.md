@@ -21,7 +21,7 @@ packages/
 ## Key Interfaces (core-sdk)
 
 - `IVisualizationPlugin` — Plugin contract: `getMetadataPluginInfo()`, `parser`, `canHandle()`, `initialize()`, `dispose()`
-- `IMetadataParser<T>` — Parser contract: `parse(content, context)`, `extractMetadataInfo(data)` hook that returns `MetadataFileInfo` (display labels) derived from already-parsed data. When omitted or returning `null`, the file produces no metadata labels
+- `IMetadataParser<T>` — Parser contract: `parse(content, context)`, `extractMetadataInfo(data)` hook that returns `MetadataFileInfo` (display labels) derived from already-parsed data. When omitted or returning `null`, the file produces no metadata labels. Optional `parseDecoration(raw, data)` turns a host Decoration into what the UI receives (see Decorated file render)
 - `IPlatformContext` — Platform abstraction: `fileSystem`, `logger`, `telemetry`, `reactBuildsBasePath`, optional `pluginSettings`
 - `MetadataPluginInfo` — Plugin metadata: `id`, `name`, `author`, `filePatterns`, `priority`
 - `PluginConfig` — Config passed to `getAllVisualizers()`: `pluginSettings?: Record<string, unknown>`
@@ -70,7 +70,18 @@ Message passing replaces global scope data injection for security and flexibilit
 - `RETRY_VISUALIZATION` — User requests re-visualization after error
 - `TELEMETRY_EVENT` — Plugin iframe reports an aggregated usage event (payload: `TelemetryEventPayload`). The host must pass it through `relayTelemetryEvent` (strict validation, rate limit, host-derived `pluginId`); the iframe never sends a plugin id. Only closed-list values and bounded counts are allowed, never prompt text, api names, paths or ids. Emitted by the vibe edit hook via the silent `sendTelemetryToHost` (not exported from the barrel)
 
-`PluginDataResponse<T = unknown>` is generic so plugin code can opt into typing the parsed data: `PluginDataResponse<MyData>`. Default-typed callers continue to work unchanged.
+`PluginDataResponse<T = unknown>` is generic so plugin code can opt into typing the parsed data: `PluginDataResponse<MyData>`. Default-typed callers continue to work unchanged. Its optional `decoration` field is present only on a Decorated render.
+
+### Decorated file render
+
+A host lays a Decoration (for example a flow debug path) over a File render. VS Code only for now: the web adapter has no entry point for a Decoration.
+
+- **Command**: `sf.metadata.viz.showDecoratedVisualizer({ callerId, filePath, decoration })`. Contributed but hidden from the palette (`when: "false"`), like `getVisualizerInfo`. Returns `{ ok: true }` or `{ ok: false, code }`; codes are listed in `visualizer-vscode-ext/src/types/ShowDecoratedVisualizer.ts`.
+- **Refused before any parse**: unknown caller, bad arguments, and unsafe or oversized Decorations (own `__proto__` / `constructor` / `prototype` keys, deep nesting, over the payload size limit).
+- **Plugin hook**: the framework calls `parser.parseDecoration?(raw, data)` after `parse` and `validate`. No hook gives `decoration_unsupported`; a throw or an `undefined` return gives `decoration_rejected`. The file still draws in both cases, with no error panel.
+- **Lasts one parse.** Save, an outside change, Retry, an autoload file switch and reopening the panel all render without it. There are no live updates for a Decoration.
+- **No text editor is opened**; the panel only. A closed panel opens and takes focus, like Show Visualizer. An open panel is shown without moving focus.
+- Telemetry (`visualization.decoration.applied` / `.rejected`) never carries the Decoration, the path or the flow name. Logs never carry the Decoration.
 
 **Utilities** (`HostCommunicationUtils.ts` in core-sdk):
 
@@ -335,6 +346,7 @@ Layout: `packages/e2e/web-adapter/` (web-engine suite), `packages/e2e/test-data/
 - The webview is two frames deep: `iframe.webview.ready` > `#active-frame`. Use `visualizerFrame(page)`.
 - CI: `.github/workflows/vscodeE2E.yml` (job `vscode-e2e`) runs on every PR under `xvfb-run`, so no window shows and nothing else in CI needs a display. Optional input `vsix-artifact` tests a packaged VSIX; PRs (`commit.yml`) and releases both pass the Build Extension VSIX. VS Code and the core extension are cached (key rotates weekly).
 - Errors that fail a test (`isWebviewError`): a crash, any error from the webview's origins, and any error with no url (code run in the page). Workbench console noise and VS Code's own webview-shell race (`Found unexpected null`) are ignored.
+- `specs/decorated-render.e2e.ts` covers the decorated command. Its three cases that need a plugin with `parseDecoration` are commented out with a `TODO(decorated-render)` note until `@salesforce/metadata-plugins` ships it.
 - See the `engine-e2e` skill for the harness/bootstrap contract and how to extend it.
 
 ## Conventions

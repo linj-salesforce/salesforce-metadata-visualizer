@@ -197,7 +197,7 @@ const cssFile = designSystemCssFileName(userTheme);
 ### Plugin Contracts
 
 - **`IVisualizationPlugin<TData>`** - Main plugin interface (`getMetadataPluginInfo`, `parser`, `canHandle`, `initialize`, `dispose?`)
-- **`IMetadataParser<TData>`** - Parser contract (`parse(filePath, versionInfo)`, `validate?(data)`, `getVizDependentFilePaths?(filePath)`)
+- **`IMetadataParser<TData>`** - Parser contract (`parse(filePath, versionInfo)`, `validate?(data)`, `getVizDependentFilePaths?(filePath)`, `parseDecoration?(raw, data)` for a host Decoration on a File render)
 
 ### Types
 

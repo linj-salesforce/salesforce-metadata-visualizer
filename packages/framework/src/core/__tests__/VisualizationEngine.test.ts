@@ -557,6 +557,122 @@ describe('VisualizationEngine', () => {
     });
   });
 
+  describe('visualize with a Decoration', () => {
+    const testFilePath = '/test/path/Route_Support_Case.flow-meta.xml';
+    const parsedData = { elements: ['Start', 'Decision'] };
+    const rawDecoration = { decoratedElements: [{ name: 'Decision', path: 'secret-path' }] };
+    let errorListener: jest.Mock;
+    let unsubscribe: () => void;
+
+    const visualizeWith = (parser: Partial<IMetadataParser<any>>, options?: object) => {
+      const plugin = createMockPlugin('flow', 'Flow', ['.flow-meta.xml'], {
+        parse: jest.fn().mockResolvedValue(parsedData),
+        ...parser,
+      });
+      mockPluginManager.findVisualizerPluginForFile.mockReturnValue(plugin);
+      return engine.visualize(testFilePath, 'render-1', options);
+    };
+
+    beforeEach(() => {
+      errorListener = jest.fn();
+      unsubscribe = engine.getErrorManager().onErrorReported(errorListener);
+    });
+
+    afterEach(() => unsubscribe());
+
+    it('leaves the result without a decoration and never calls the hook when none is supplied', async () => {
+      const parseDecoration = jest.fn();
+
+      for (const options of [undefined, {}, { decoration: undefined }]) {
+        const result = await visualizeWith({ parseDecoration }, options);
+        expect(result).not.toBeNull();
+        expect(result).not.toHaveProperty('decoration');
+      }
+      expect(parseDecoration).not.toHaveBeenCalled();
+    });
+
+    it('applies the value the hook resolves, called once with the Decoration and the parsed data', async () => {
+      const parsedDecoration = { highlighted: ['Decision'] };
+      const parseDecoration = jest.fn().mockResolvedValue(parsedDecoration);
+
+      const result = await visualizeWith({ parseDecoration }, { decoration: rawDecoration });
+
+      expect(parseDecoration).toHaveBeenCalledTimes(1);
+      expect(parseDecoration).toHaveBeenCalledWith(rawDecoration, parsedData);
+      expect(result!.decoration).toEqual({ status: 'applied', decoration: parsedDecoration });
+      expect(result!.rendered.html).toBe('<html>Test HTML</html>');
+    });
+
+    it('reports unsupported and still renders when the plugin has no hook', async () => {
+      const result = await visualizeWith({}, { decoration: rawDecoration });
+
+      expect(result!.decoration).toEqual({ status: 'unsupported' });
+      expect(result!.rendered.html).toBe('<html>Test HTML</html>');
+      expect(errorListener).not.toHaveBeenCalled();
+    });
+
+    it('reports rejected, still renders, and logs no Decoration content when the hook throws', async () => {
+      const parseDecoration = jest.fn().mockRejectedValue(new Error('bad element secret-path'));
+
+      const result = await visualizeWith({ parseDecoration }, { decoration: rawDecoration });
+
+      expect(result!.decoration).toEqual({ status: 'rejected' });
+      expect(result!.data).toEqual(parsedData);
+      expect(result!.rendered.html).toBe('<html>Test HTML</html>');
+      expect(errorListener).not.toHaveBeenCalled();
+      expect(mockLogger.warn).toHaveBeenCalledWith('Plugin flow rejected the Decoration');
+      const logged = JSON.stringify([
+        mockLogger.warn.mock.calls,
+        mockLogger.error.mock.calls,
+        mockLogger.debug.mock.calls,
+      ]);
+      expect(logged).not.toContain('secret-path');
+    });
+
+    it('reports rejected and still renders when the hook returns undefined', async () => {
+      const parseDecoration = jest.fn().mockResolvedValue(undefined);
+
+      const result = await visualizeWith({ parseDecoration }, { decoration: rawDecoration });
+
+      expect(result!.decoration).toEqual({ status: 'rejected' });
+      expect(result!.rendered.html).toBe('<html>Test HTML</html>');
+      expect(errorListener).not.toHaveBeenCalled();
+    });
+
+    it('takes the existing error path without calling the hook when parsing fails', async () => {
+      const parseDecoration = jest.fn();
+
+      const result = await visualizeWith(
+        { parse: jest.fn().mockRejectedValue(new Error('Parse failed')), parseDecoration },
+        { decoration: rawDecoration }
+      );
+
+      expect(result).toBeNull();
+      expect(parseDecoration).not.toHaveBeenCalled();
+      expect(errorListener).toHaveBeenCalledWith(
+        expect.objectContaining({ category: ErrorCategory.Rendering, pluginId: 'flow' })
+      );
+    });
+
+    it('takes the existing error path without calling the hook when validation fails', async () => {
+      const parseDecoration = jest.fn();
+
+      const result = await visualizeWith(
+        {
+          validate: jest.fn().mockReturnValue({ valid: false, errors: ['bad'], warnings: [] }),
+          parseDecoration,
+        },
+        { decoration: rawDecoration }
+      );
+
+      expect(result).toBeNull();
+      expect(parseDecoration).not.toHaveBeenCalled();
+      expect(errorListener).toHaveBeenCalledWith(
+        expect.objectContaining({ category: ErrorCategory.Validation })
+      );
+    });
+  });
+
   describe('visualizeData', () => {
     const rawPayload = { kind: 'intent', nodes: [] };
 

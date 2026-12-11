@@ -127,7 +127,7 @@ describe('registerCommands — sf.metadata.viz.showVisualizerData', () => {
     await expect(result).rejects.toBe(thrown);
     expect(telemetry.sendException).toHaveBeenCalledWith(
       'command.error',
-      expect.objectContaining({ message: 'Payload visualization failed.' }),
+      expect.objectContaining({ message: 'Visualizer command failed.' }),
       {
         commandId: 'sf.metadata.viz.showVisualizerData',
         entryPoint: 'externalExtension',
@@ -474,7 +474,7 @@ describe('registerCommands — sf.metadata.viz.showVisualizerData', () => {
     await expect(result).rejects.toBe(thrown);
     expect(telemetry.sendException).toHaveBeenCalledWith(
       'command.error',
-      expect.objectContaining({ message: 'Payload visualization failed.' }),
+      expect.objectContaining({ message: 'Visualizer command failed.' }),
       {
         commandId: 'sf.metadata.viz.updateVisualizerData',
         entryPoint: 'externalExtension',

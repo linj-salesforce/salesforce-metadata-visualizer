@@ -12,6 +12,7 @@ import {
   VisualizationResult,
   PluginManager,
   VisualizeDataOutcome,
+  type DecorationOutcome,
 } from '@salesforce/metadata-visualizer-core';
 import {
   IPlatformContext,
@@ -38,21 +39,39 @@ import { VisualizerConfigStore } from '../utils/VisualizerConfigStore';
 import { VisualizerFileSystem } from '../adapters/VisualizerFileSystem';
 import { ErrorTemplate } from './webview/templates/ErrorTemplate';
 import { ShowVisualizerDataResult } from '../types/ShowVisualizerData';
+import {
+  ShowDecoratedVisualizerResult,
+  type ShowDecoratedVisualizerFailureCode,
+} from '../types/ShowDecoratedVisualizer';
 import { UpdateVisualizerDataResult } from '../types/UpdateVisualizerData';
 import { PayloadTelemetryEvent } from '../telemetry/payloadTelemetry';
+import { DecorationTelemetryEvent } from '../telemetry/decorationTelemetry';
 
+// A file target carries a Decoration only when visualizeDecoratedAndRender
+// created it. Every refresh builds a fresh target, so the Decoration lasts for
+// one parse.
 type RenderTarget =
-  | { kind: 'file'; filePath: string; renderId: string }
+  | { kind: 'file'; filePath: string; renderId: string; decoration?: unknown }
   | { kind: 'payload'; pluginId: string; renderId: string; claimedCallerId: string };
 type RenderRequest =
-  | { kind: 'file'; filePath: string }
+  | { kind: 'file'; filePath: string; decoration?: unknown }
   | { kind: 'payload'; pluginId: string; claimedCallerId: string };
+type FileRenderRequest = Extract<RenderRequest, { kind: 'file' }>;
 export type RenderCause = 'manual' | 'autoload' | 'saveRefresh' | 'textChangeRefresh' | 'retry';
 export type FileRenderOutcome = 'success' | 'failed' | 'superseded' | 'disposed';
 
+/** How a File render ended, in the detail the decorated entry point needs. */
+type FileRenderResult =
+  | { kind: 'painted'; pluginId: string; decoration?: DecorationOutcome }
+  | { kind: 'unsupported' }
+  | { kind: 'unsaved' }
+  | { kind: 'failed' }
+  | { kind: 'superseded' }
+  | { kind: 'disposed' };
+
 type StoredPluginDataContext = Pick<
   PluginDataResponse,
-  'data' | 'context' | 'fileId' | 'revision' | 'selectableNodes'
+  'data' | 'context' | 'fileId' | 'revision' | 'selectableNodes' | 'decoration'
 > & { renderId: string };
 type PaintedRenderState =
   | { kind: 'none' }
@@ -123,6 +142,32 @@ function getSafeErrorName(error: unknown): string {
 
 function generateSessionId(): string {
   return `${SESSION_ID_PREFIX}_${randomUUID()}`;
+}
+
+const UNPAINTED_DECORATED_RESULT_CODES: Record<
+  Exclude<FileRenderResult['kind'], 'painted'>,
+  ShowDecoratedVisualizerFailureCode
+> = {
+  unsupported: 'file_not_supported',
+  unsaved: 'unsaved_changes',
+  failed: 'plugin_error',
+  superseded: 'superseded',
+  disposed: 'cancelled',
+};
+
+function toDecoratedResult(outcome: FileRenderResult): ShowDecoratedVisualizerResult {
+  if (outcome.kind !== 'painted') {
+    return { ok: false, code: UNPAINTED_DECORATED_RESULT_CODES[outcome.kind] };
+  }
+  switch (outcome.decoration?.status) {
+    case 'applied':
+      return { ok: true };
+    case 'rejected':
+      return { ok: false, code: 'decoration_rejected' };
+    case 'unsupported':
+    case undefined:
+      return { ok: false, code: 'decoration_unsupported' };
+  }
 }
 
 /**
@@ -381,11 +426,76 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     existingPanel?: vscode.WebviewPanel,
     cause: RenderCause = 'manual'
   ): Promise<FileRenderOutcome> {
-    if (this.disposed) {
-      return 'disposed';
+    const outcome = await this.renderFile(
+      { kind: 'file', filePath: documentUri.fsPath },
+      extensionUri,
+      mode,
+      existingPanel,
+      cause
+    );
+    switch (outcome.kind) {
+      case 'painted':
+      case 'unsupported':
+      case 'unsaved':
+        return 'success';
+      default:
+        return outcome.kind;
     }
-    const filePath = documentUri.fsPath;
-    const request = this.beginRender({ kind: 'file', filePath }, cause);
+  }
+
+  /**
+   * Render a file with a Decoration from another extension, for this parse only.
+   *
+   * Same as a manual {@link visualizeAndRender} in Pro Code mode, except that the
+   * Decoration goes to the plugin's `parseDecoration` hook. A missing or failing
+   * hook still paints the file without the Decoration, and the result says so.
+   * Results never carry error detail. Opens no text editor.
+   *
+   * @param documentUri - URI of the file to render
+   * @param extensionUri - URI of the extension
+   * @param options.decoration - Detached, validated Decoration snapshot
+   * @param options.claimedCallerId - Caller id, used for telemetry only
+   */
+  async visualizeDecoratedAndRender(
+    documentUri: vscode.Uri,
+    extensionUri: vscode.Uri,
+    options: { decoration: unknown; claimedCallerId: string }
+  ): Promise<ShowDecoratedVisualizerResult> {
+    const outcome = await this.renderFile(
+      { kind: 'file', filePath: documentUri.fsPath, decoration: options.decoration },
+      extensionUri,
+      VisualizationMode.PRO_CODE,
+      undefined,
+      'manual'
+    );
+    const result = toDecoratedResult(outcome);
+    const properties = {
+      ...(outcome.kind === 'painted' && { pluginId: outcome.pluginId }),
+      claimedCallerId: options.claimedCallerId,
+    };
+    if (result.ok) {
+      this.telemetry.sendEvent(DecorationTelemetryEvent.APPLIED, properties);
+    } else {
+      this.telemetry.sendEvent(DecorationTelemetryEvent.REJECTED, {
+        ...properties,
+        reason: result.code,
+      });
+    }
+    return result;
+  }
+
+  private async renderFile(
+    fileRequest: FileRenderRequest,
+    extensionUri: vscode.Uri,
+    mode: VisualizationMode,
+    existingPanel: vscode.WebviewPanel | undefined,
+    cause: RenderCause
+  ): Promise<FileRenderResult> {
+    if (this.disposed) {
+      return { kind: 'disposed' };
+    }
+    const { filePath } = fileRequest;
+    const request = this.beginRender(fileRequest, cause);
     this.vsCodeLogger.info(
       `Visualizing and rendering: ${filePath} (mode: ${mode}${existingPanel ? ', using existing panel' : ''})`
     );
@@ -401,7 +511,7 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     // 4. Without adding this directory to localResourceRoots, the webview will block loading those assets
     const pluginsReactBuildUri = await this.findPluginsReactBuildUri();
     if (!this.isCurrentRender(request)) {
-      return this.outcomeFor(request);
+      return { kind: this.outcomeFor(request) };
     }
 
     if (pluginsReactBuildUri) {
@@ -452,21 +562,21 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     if (!this.canVisualize(filePath)) {
       await this.handleUnsupportedFile(host, filePath);
       if (!this.isCurrentRender(request)) {
-        return this.outcomeFor(request);
+        return { kind: this.outcomeFor(request) };
       }
       this.transition({ kind: 'paint', view: 'unsupported', target: request.target, host });
-      return 'success';
+      return { kind: 'unsupported' };
     }
 
     // The dirty-file template is likewise a file-side paint that short-circuits before
     // displayVisualization, so it clears the preview flag at its paint too.
     if (await this.isDocumentDirty(filePath)) {
       if (!this.isCurrentRender(request)) {
-        return this.outcomeFor(request);
+        return { kind: this.outcomeFor(request) };
       }
       host.showUnsavedChanges();
       this.transition({ kind: 'paint', view: 'unsaved', target: request.target, host });
-      return 'success';
+      return { kind: 'unsaved' };
     }
 
     host.showLoading('Loading visualization...');
@@ -477,10 +587,14 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     );
 
     // Call framework's visualize method (handles errors internally)
-    const result = await this.visualize(filePath, request.target.renderId);
+    const { decoration } = fileRequest;
+    const result =
+      decoration === undefined
+        ? await this.visualize(filePath, request.target.renderId)
+        : await this.visualize(filePath, request.target.renderId, { decoration });
 
     if (!this.isCurrentRender(request)) {
-      return this.outcomeFor(request);
+      return { kind: this.outcomeFor(request) };
     }
 
     // Check if visualization succeeded
@@ -488,22 +602,44 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
       // Error occurred - already reported to ErrorManager
       // ErrorManager listener will trigger showErrorPanel()
       this.vsCodeLogger.warn('Visualization failed - errors reported to ErrorManager');
-      return 'failed';
+      return { kind: 'failed' };
     }
 
     // Display the successful visualization
-    const painted = await this.displayVisualization(
-      result,
-      host,
-      request.target,
-      request,
-      pluginsReactBuildUri
-    );
+    let painted: boolean;
+    try {
+      painted = await this.displayVisualization(
+        result,
+        host,
+        request.target,
+        request,
+        pluginsReactBuildUri
+      );
+    } catch (error) {
+      if (!this.isCurrentRender(request) || this.currentHost !== host) {
+        return { kind: this.outcomeFor(request) };
+      }
+      this.transition({ kind: 'paintFailed' });
+      this.vsCodeLogger.error(`Failed to display visualization (${getSafeErrorName(error)}).`);
+      try {
+        this.showErrorPanel({
+          category: ErrorCategory.Rendering,
+          message: 'Unable to display the visualization.',
+          pluginId: result.plugin.metadata.id,
+          context: { phase: 'display', renderId: request.target.renderId },
+        });
+      } catch (fallbackError) {
+        this.vsCodeLogger.error(
+          `Failed to display error panel (${getSafeErrorName(fallbackError)}).`
+        );
+      }
+      return { kind: 'failed' };
+    }
     if (!painted) {
-      return this.outcomeFor(request);
+      return { kind: this.outcomeFor(request) };
     }
     this.vsCodeLogger.success('Visualization displayed successfully');
-    return 'success';
+    return { kind: 'painted', pluginId: result.plugin.metadata.id, decoration: result.decoration };
   }
 
   /**
@@ -924,6 +1060,7 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     pluginsReactBuildUri?: vscode.Uri
   ): Promise<boolean> {
     const { plugin, rendered, validation, data, selectableNodes } = result;
+    const decoration = 'decoration' in result ? result.decoration : undefined;
     if (result.source.kind !== target.kind) {
       throw new Error(
         `Visualization source mismatch: expected ${target.kind}, received ${result.source.kind}`
@@ -1001,6 +1138,7 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
       // on the VisualizationResult (VisualizationEngine.computeSelectableNodes).
       // Recomputing here would run the parser's getSelectableNodes hook twice.
       selectableNodes,
+      ...(decoration?.status === 'applied' && { decoration: decoration.decoration }),
     };
     const activeVizPaths: string[] = [];
     if (target.kind === 'file') {
@@ -1681,6 +1819,7 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
       fileId: pluginDataContext.fileId,
       revision: pluginDataContext.revision,
       selectableNodes: pluginDataContext.selectableNodes,
+      ...('decoration' in pluginDataContext && { decoration: pluginDataContext.decoration }),
     };
     void host.postMessage({
       type: WebviewMessageType.PLUGIN_DATA_RESPONSE,

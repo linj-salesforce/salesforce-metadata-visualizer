@@ -79,11 +79,24 @@ interface BaseVisualizationResult<T> {
   selectableNodes?: SelectableNode[];
 }
 
+/**
+ * What happened to the Decoration supplied with a File render. `applied` carries
+ * the value returned by the parser's `parseDecoration` hook; `unsupported` means
+ * the plugin has no hook; `rejected` means the hook threw or returned `undefined`.
+ * The file renders in every case.
+ */
+export type DecorationOutcome =
+  | { status: 'applied'; decoration: unknown }
+  | { status: 'unsupported' }
+  | { status: 'rejected' };
+
 /** Result produced by the production file-backed visualization path. */
 export interface FileVisualizationResult<T = unknown> extends BaseVisualizationResult<T> {
   source: { kind: 'file'; filePath: string };
   /** Extended metadata information is meaningful only for file-backed metadata. */
   metadata?: MetadataFileInfo;
+  /** Absent when the caller supplied no Decoration. */
+  decoration?: DecorationOutcome;
 }
 
 /** Result produced by the by-id in-memory payload path. */
@@ -159,11 +172,15 @@ export class VisualizationEngine {
    * Does not throw errors - returns result with success flag.
    *
    * @param filePath - Path to metadata file
+   * @param options.decoration - Optional Decoration for this render only, passed
+   *   to the parser's `parseDecoration` hook. Its outcome is returned in-band and
+   *   never reported to ErrorManager, so a bad Decoration cannot hide the file.
    * @returns Complete visualization result (success or failure)
    */
   async visualize<T = unknown>(
     filePath: string,
-    invocationId?: string
+    invocationId?: string,
+    options?: { decoration?: unknown }
   ): Promise<FileVisualizationResult<T> | null> {
     const telemetry = this.context.telemetry.createChild({ component: 'VisualizationEngine' });
     const fileExtension = this.context.fileSystem.extname(filePath) || 'unknown';
@@ -255,6 +272,12 @@ export class VisualizationEngine {
         }
       }
 
+      // 4b. Run the plugin's Decoration hook when the caller supplied one.
+      const decoration =
+        options?.decoration === undefined
+          ? undefined
+          : await this.applyDecoration(plugin, options.decoration, data);
+
       // 5. Render visualization
       this.logger.debug('Rendering visualization...');
       const rendered = await this.renderVisualization(plugin, data);
@@ -275,6 +298,7 @@ export class VisualizationEngine {
         rendered,
         metadata: metadata || undefined,
         selectableNodes,
+        ...(decoration && { decoration }),
       };
     } catch (error) {
       this.logger.error(`Failed to visualize ${filePath}:`, error);
@@ -653,6 +677,36 @@ export class VisualizationEngine {
         error
       );
       return undefined;
+    }
+  }
+
+  /**
+   * Run the parser's optional `parseDecoration` hook on a host-supplied
+   * Decoration. A hook that throws or returns `undefined` rejects only the
+   * Decoration, so the file still renders. The warn log names the plugin only: the Decoration and the error
+   * message can both carry customer content.
+   *
+   * @private
+   */
+  private async applyDecoration<T>(
+    plugin: RegisteredPlugin<T>,
+    raw: unknown,
+    data: T
+  ): Promise<DecorationOutcome> {
+    const parseDecoration = plugin.parser.parseDecoration;
+    if (!parseDecoration) {
+      return { status: 'unsupported' };
+    }
+    try {
+      const decoration = await parseDecoration.call(plugin.parser, raw, data);
+      if (decoration === undefined) {
+        this.logger.warn(`Plugin ${plugin.metadata.id} returned no Decoration`);
+        return { status: 'rejected' };
+      }
+      return { status: 'applied', decoration };
+    } catch {
+      this.logger.warn(`Plugin ${plugin.metadata.id} rejected the Decoration`);
+      return { status: 'rejected' };
     }
   }
 

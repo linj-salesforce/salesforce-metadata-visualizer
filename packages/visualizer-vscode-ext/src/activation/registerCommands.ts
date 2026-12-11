@@ -14,9 +14,14 @@ import {
   ShowVisualizerDataResult,
   type ShowVisualizerDataFailureCode,
 } from '../types/ShowVisualizerData';
+import {
+  ShowDecoratedVisualizerResult,
+  type ShowDecoratedVisualizerFailureCode,
+} from '../types/ShowDecoratedVisualizer';
 import { UpdateVisualizerDataResult } from '../types/UpdateVisualizerData';
 import { validateAndSnapshotPayload } from '../utils/validatePayload';
 import { PayloadTelemetryEvent } from '../telemetry/payloadTelemetry';
+import { DecorationTelemetryEvent } from '../telemetry/decorationTelemetry';
 
 const normalizeIdentifier = (value: unknown): string | undefined => {
   if (typeof value !== 'string') {
@@ -58,6 +63,26 @@ const readCommandEnvelope = (
   } catch {
     return { ok: false, unsafe: true };
   }
+};
+
+type CallerCheckResult =
+  | { ok: true; claimedCallerId: string }
+  | { ok: false; code: 'invalid_arguments' }
+  | { ok: false; code: 'caller_not_installed'; claimedCallerId: string };
+
+/**
+ * VS Code exposes only a caller-provided extension id. Installation and
+ * equality checks provide correlation, not caller authentication.
+ */
+const checkCaller = (callerIdValue: unknown): CallerCheckResult => {
+  const claimedCallerId = normalizeIdentifier(callerIdValue);
+  if (!claimedCallerId) {
+    return { ok: false, code: 'invalid_arguments' };
+  }
+  if (!vscode.extensions.getExtension(claimedCallerId)) {
+    return { ok: false, code: 'caller_not_installed', claimedCallerId };
+  }
+  return { ok: true, claimedCallerId };
 };
 
 const readPayloadCommandEnvelope = (value: unknown): CommandEnvelopeResult =>
@@ -135,9 +160,14 @@ export function registerCommands(
   ):
     | { ok: true; claimedCallerId: string; pluginId: string; snapshot: unknown }
     | { ok: false; code: ShowVisualizerDataFailureCode } => {
-    const claimedCallerId = normalizeIdentifier(callerIdValue);
+    const caller = checkCaller(callerIdValue);
     const pluginId = normalizeIdentifier(pluginIdValue);
-    if (!pluginId || !claimedCallerId || data === null || data === undefined) {
+    if (
+      !pluginId ||
+      (!caller.ok && caller.code === 'invalid_arguments') ||
+      data === null ||
+      data === undefined
+    ) {
       telemetry.sendEvent(PayloadTelemetryEvent.REJECTED, {
         status: 'invalid',
         reason: 'invalid_arguments',
@@ -145,18 +175,17 @@ export function registerCommands(
       return { ok: false, code: 'invalid_arguments' };
     }
 
-    // VS Code exposes only a caller-provided extension id. Installation and
-    // equality checks provide correlation, not caller authentication.
-    if (!vscode.extensions.getExtension(claimedCallerId)) {
+    if (!caller.ok) {
       telemetry.sendEvent(PayloadTelemetryEvent.REJECTED, {
         status: 'invalid',
         reason: 'caller_not_installed',
-        claimedCallerId,
+        claimedCallerId: caller.claimedCallerId,
         pluginId,
       });
       engine.getLogger().warn('Rejected in-memory visualization from an unknown caller.');
       return { ok: false, code: 'caller_not_installed' };
     }
+    const { claimedCallerId } = caller;
 
     const status = engine.getPluginManager().getPluginStatus(pluginId);
     if (!status) {
@@ -415,6 +444,75 @@ export function registerCommands(
     )
   );
 
+  // *** Decorated File render command (programmatic-only) ***
+  // Lets another extension render a workspace file with a Decoration that the
+  // file's plugin checks against its parsed data, for that one render. Hidden
+  // from the command palette ("when": "false" in package.json contributions).
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      'sf.metadata.viz.showDecoratedVisualizer',
+      async (arg?: unknown): Promise<ShowDecoratedVisualizerResult> => {
+        const refuse = (
+          code: ShowDecoratedVisualizerFailureCode,
+          claimedCallerId?: string
+        ): ShowDecoratedVisualizerResult => {
+          telemetry.sendEvent(
+            DecorationTelemetryEvent.REJECTED,
+            claimedCallerId === undefined ? { reason: code } : { claimedCallerId, reason: code }
+          );
+          return { ok: false, code };
+        };
+
+        const envelope = readCommandEnvelope(arg, ['callerId', 'filePath', 'decoration']);
+        if (!envelope.ok) {
+          return refuse(envelope.unsafe ? 'unsafe_decoration' : 'invalid_arguments');
+        }
+        const { callerId, filePath, decoration } = envelope.values;
+        if (decoration === null || decoration === undefined) {
+          return refuse('invalid_arguments');
+        }
+
+        const caller = checkCaller(callerId);
+        if (!caller.ok) {
+          if (caller.code === 'invalid_arguments') {
+            return refuse(caller.code);
+          }
+          engine.getLogger().warn('Rejected decorated visualization from an unknown caller.');
+          return refuse(caller.code, caller.claimedCallerId);
+        }
+        const { claimedCallerId } = caller;
+
+        const inspection = validateAndSnapshotPayload(decoration);
+        if (!inspection.valid) {
+          engine.getLogger().warn(`Rejected Decoration: ${inspection.reason}.`);
+          return refuse(
+            inspection.reason === 'too_large' ? 'decoration_too_large' : 'unsafe_decoration',
+            claimedCallerId
+          );
+        }
+
+        const uri =
+          typeof filePath === 'string' && filePath.length > 0
+            ? resolvePathToUri(filePath, engine)
+            : undefined;
+        if (!uri) {
+          return refuse('invalid_arguments', claimedCallerId);
+        }
+
+        return commandWrapper(
+          'sf.metadata.viz.showDecoratedVisualizer',
+          telemetry,
+          () =>
+            engine.visualizeDecoratedAndRender(uri, context.extensionUri, {
+              decoration: inspection.snapshot,
+              claimedCallerId,
+            }),
+          { entryPoint: 'externalExtension', claimedCallerId }
+        );
+      }
+    )
+  );
+
   // *** A4D Integration Command ***
   // These commands expose visualization capabilities for cross-extension communication
   // with Agentforce Vibes (cline-fork). They are hidden from the command palette.
@@ -499,7 +597,7 @@ async function commandWrapper<T>(
     );
     const reportedError = options.reportDetailedException
       ? error
-      : new Error('Payload visualization failed.');
+      : new Error('Visualizer command failed.');
     telemetry.sendException('command.error', reportedError, {
       commandId,
       ...properties,
