@@ -606,13 +606,35 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     }
 
     // Display the successful visualization
-    const painted = await this.displayVisualization(
-      result,
-      host,
-      request.target,
-      request,
-      pluginsReactBuildUri
-    );
+    let painted: boolean;
+    try {
+      painted = await this.displayVisualization(
+        result,
+        host,
+        request.target,
+        request,
+        pluginsReactBuildUri
+      );
+    } catch (error) {
+      if (!this.isCurrentRender(request) || this.currentHost !== host) {
+        return { kind: this.outcomeFor(request) };
+      }
+      this.transition({ kind: 'paintFailed' });
+      this.vsCodeLogger.error(`Failed to display visualization (${getSafeErrorName(error)}).`);
+      try {
+        this.showErrorPanel({
+          category: ErrorCategory.Rendering,
+          message: 'Unable to display the visualization.',
+          pluginId: result.plugin.metadata.id,
+          context: { phase: 'display', renderId: request.target.renderId },
+        });
+      } catch (fallbackError) {
+        this.vsCodeLogger.error(
+          `Failed to display error panel (${getSafeErrorName(fallbackError)}).`
+        );
+      }
+      return { kind: 'failed' };
+    }
     if (!painted) {
       return { kind: this.outcomeFor(request) };
     }

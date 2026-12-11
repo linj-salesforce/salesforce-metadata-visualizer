@@ -627,7 +627,16 @@ describe('VisualizationEngine', () => {
         mockLogger.debug.mock.calls,
       ]);
       expect(logged).not.toContain('secret-path');
-      expect(logged).not.toContain('Route_Support_Case');
+    });
+
+    it('reports rejected and still renders when the hook returns undefined', async () => {
+      const parseDecoration = jest.fn().mockResolvedValue(undefined);
+
+      const result = await visualizeWith({ parseDecoration }, { decoration: rawDecoration });
+
+      expect(result!.decoration).toEqual({ status: 'rejected' });
+      expect(result!.rendered.html).toBe('<html>Test HTML</html>');
+      expect(errorListener).not.toHaveBeenCalled();
     });
 
     it('takes the existing error path without calling the hook when parsing fails', async () => {

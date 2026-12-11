@@ -63,8 +63,8 @@ export interface IMetadataParser<TData> {
    * after {@link parse} and {@link validate} succeed, and only when the host
    * supplied a Decoration. It receives a detached copy of the Decoration and the
    * parsed data. Its return value is what the plugin UI receives in
-   * `PluginDataResponse.decoration`. Throw to reject the Decoration: the file
-   * still renders, without it.
+   * `PluginDataResponse.decoration`. Throw (or return `undefined`) to reject the
+   * Decoration: the file still renders, without it.
    *
    * A plugin without this hook never shows Decorations.
    *

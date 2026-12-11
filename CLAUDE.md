@@ -74,14 +74,14 @@ Message passing replaces global scope data injection for security and flexibilit
 
 ### Decorated file render
 
-A host lays a Decoration (for example a flow debug path) over a File render.
+A host lays a Decoration (for example a flow debug path) over a File render. VS Code only for now: the web adapter has no entry point for a Decoration.
 
 - **Command**: `sf.metadata.viz.showDecoratedVisualizer({ callerId, filePath, decoration })`. Contributed but hidden from the palette (`when: "false"`), like `getVisualizerInfo`. Returns `{ ok: true }` or `{ ok: false, code }`; codes are listed in `visualizer-vscode-ext/src/types/ShowDecoratedVisualizer.ts`.
 - **Refused before any parse**: unknown caller, bad arguments, and unsafe or oversized Decorations (own `__proto__` / `constructor` / `prototype` keys, deep nesting, over the payload size limit).
-- **Plugin hook**: the framework calls `parser.parseDecoration?(raw, data)` after `parse` and `validate`. No hook gives `decoration_unsupported`; a throw gives `decoration_rejected`. The file still draws in both cases, with no error panel.
+- **Plugin hook**: the framework calls `parser.parseDecoration?(raw, data)` after `parse` and `validate`. No hook gives `decoration_unsupported`; a throw or an `undefined` return gives `decoration_rejected`. The file still draws in both cases, with no error panel.
 - **Lasts one parse.** Save, an outside change, Retry, an autoload file switch and reopening the panel all render without it. There are no live updates for a Decoration.
-- **No text editor is opened** and focus is not moved; the panel only.
-- Telemetry (`visualization.decoration.applied` / `.rejected`) and logs never carry the Decoration, the path or the flow name.
+- **No text editor is opened**; the panel only. A closed panel opens and takes focus, like Show Visualizer. An open panel is shown without moving focus.
+- Telemetry (`visualization.decoration.applied` / `.rejected`) never carries the Decoration, the path or the flow name. Logs never carry the Decoration.
 
 **Utilities** (`HostCommunicationUtils.ts` in core-sdk):
 

@@ -42,8 +42,6 @@ export { SalesforceXMLParser } from './sdk/utils/xmlParser.js';
 export { Logger } from './sdk/utils/logger.js';
 export { ErrorBuilder } from './sdk/utils/errors/ErrorBuilder.js';
 export { setupErrorHandlers } from './sdk/utils/errors/setupHandlers.js';
-export { inspectObjectGraph } from './sdk/utils/inspectObjectGraph.js';
-export type { ObjectGraphIssue, ObjectGraphIssueCode } from './sdk/utils/inspectObjectGraph.js';
 
 // Webview message contract (single source of truth for postMessage types)
 export { WebviewMessageType, VALID_MESSAGE_TYPES } from './sdk/webviewMessageTypes.js';

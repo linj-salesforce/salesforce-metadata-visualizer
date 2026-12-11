@@ -224,7 +224,6 @@ const cssFile = designSystemCssFileName(userTheme);
 - **`ErrorBoundary`** - React error boundary for catching rendering errors
 - **`SalesforceXMLParser`** - Utility class for parsing Salesforce XML files with sensible defaults
 - **`Logger`** - Simple console-based logger utility (plugins can also use platform logger from `IPlatformContext`)
-- **`inspectObjectGraph`** - Reports unsafe shapes in untrusted data (shared or cyclic references, non-plain prototypes, symbol or accessor keys, `__proto__` / `constructor` / `prototype` keys, nesting past a depth limit). Never throws; issue paths carry no content
 
 ### Webview Messaging
 

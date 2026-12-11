@@ -281,6 +281,44 @@ describe('VSCodeVisualizationEngine Decorated renders', () => {
     expect(visualize).not.toHaveBeenCalled();
   });
 
+  it('reports plugin_error and shows the error panel when the plugin throws while the view is drawn', async () => {
+    const throwingPlugin = {
+      ...filePlugin,
+      parser: {
+        ...filePlugin.parser,
+        getVizDependentFilePaths: jest.fn().mockRejectedValue(new Error('secret failure')),
+      },
+    };
+    jest.spyOn(engine, 'visualize').mockResolvedValue({
+      ...fileVisualization,
+      plugin: throwingPlugin,
+      decoration: { status: 'applied', decoration: appliedDecoration },
+    });
+
+    await expect(
+      engine.visualizeDecoratedAndRender(documentUri, extensionUri, options)
+    ).resolves.toEqual({ ok: false, code: 'plugin_error' });
+
+    expect(host.showContent).toHaveBeenCalledTimes(1);
+    expect(host.showContent.mock.calls[0][0]).toContain('Unable to display the visualization.');
+    expect(await requestPluginData()).toBeUndefined();
+    expect(telemetry.sendEvent).toHaveBeenCalledWith('visualization.decoration.rejected', {
+      claimedCallerId: 'salesforce.caller',
+      reason: 'plugin_error',
+    });
+    expect(everythingLoggedOrSent()).not.toMatch(/secret/);
+  });
+
+  it('opens no text editor', async () => {
+    const showTextDocument = jest.fn();
+    (vscode.window as any).showTextDocument = showTextDocument;
+    frameworkDecorationOutcome({ status: 'applied', decoration: appliedDecoration });
+
+    await engine.visualizeDecoratedAndRender(documentUri, extensionUri, options);
+
+    expect(showTextDocument).not.toHaveBeenCalled();
+  });
+
   it('reports a failed, superseded or disposed render by code only', async () => {
     const visualize = jest.spyOn(engine, 'visualize').mockResolvedValueOnce(null);
     await expect(

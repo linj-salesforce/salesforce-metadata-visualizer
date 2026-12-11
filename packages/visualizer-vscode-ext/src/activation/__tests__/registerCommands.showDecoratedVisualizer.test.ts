@@ -86,6 +86,15 @@ describe('registerCommands — sf.metadata.viz.showDecoratedVisualizer', () => {
     expect(sent).toEqual({ elements: [{ name: 'Decision' }] });
   });
 
+  it('opens no text editor', async () => {
+    const showTextDocument = jest.fn();
+    (vscode.window as any).showTextDocument = showTextDocument;
+
+    await expect(showDecorated(validArgs())).resolves.toEqual({ ok: true });
+
+    expect(showTextDocument).not.toHaveBeenCalled();
+  });
+
   const withAccessor = (key: string) => {
     const envelope = validArgs();
     Object.defineProperty(envelope, key, { get: () => 'value', enumerable: true });

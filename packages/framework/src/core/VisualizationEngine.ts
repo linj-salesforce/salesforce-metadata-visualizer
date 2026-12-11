@@ -82,8 +82,8 @@ interface BaseVisualizationResult<T> {
 /**
  * What happened to the Decoration supplied with a File render. `applied` carries
  * the value returned by the parser's `parseDecoration` hook; `unsupported` means
- * the plugin has no hook; `rejected` means the hook threw. The file renders in
- * every case.
+ * the plugin has no hook; `rejected` means the hook threw or returned `undefined`.
+ * The file renders in every case.
  */
 export type DecorationOutcome =
   | { status: 'applied'; decoration: unknown }
@@ -682,8 +682,8 @@ export class VisualizationEngine {
 
   /**
    * Run the parser's optional `parseDecoration` hook on a host-supplied
-   * Decoration. A throwing hook rejects only the Decoration, so the file still
-   * renders. The warn log names the plugin only: the Decoration and the error
+   * Decoration. A hook that throws or returns `undefined` rejects only the
+   * Decoration, so the file still renders. The warn log names the plugin only: the Decoration and the error
    * message can both carry customer content.
    *
    * @private
@@ -699,6 +699,10 @@ export class VisualizationEngine {
     }
     try {
       const decoration = await parseDecoration.call(plugin.parser, raw, data);
+      if (decoration === undefined) {
+        this.logger.warn(`Plugin ${plugin.metadata.id} returned no Decoration`);
+        return { status: 'rejected' };
+      }
       return { status: 'applied', decoration };
     } catch {
       this.logger.warn(`Plugin ${plugin.metadata.id} rejected the Decoration`);
