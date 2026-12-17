@@ -5,12 +5,14 @@
  * For full license text, see LICENSE.txt file in the repo root or https://opensource.org/licenses/BSD-3-Clause
  **/
 
-import type { SanitizedPluginError, ShowVisualizerDataFailureCode } from './ShowVisualizerData';
+import type { PayloadRenderFailureCode, SanitizedPluginError } from './ShowVisualizerData';
 
+/** `update_unsupported` is the answer for a valid token from a render made with `filePath`. */
 export type UpdateVisualizerDataFailureCode =
-  | ShowVisualizerDataFailureCode
+  | PayloadRenderFailureCode
   | 'stale_render'
   | 'unauthorized'
+  | 'update_unsupported'
   | 'delivery_failed';
 
 export type UpdateVisualizerDataResult =

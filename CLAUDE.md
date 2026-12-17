@@ -21,7 +21,7 @@ packages/
 ## Key Interfaces (core-sdk)
 
 - `IVisualizationPlugin` — Plugin contract: `getMetadataPluginInfo()`, `parser`, `canHandle()`, `initialize()`, `dispose()`
-- `IMetadataParser<T>` — Parser contract: `parse(content, context)`, `extractMetadataInfo(data)` hook that returns `MetadataFileInfo` (display labels) derived from already-parsed data. When omitted or returning `null`, the file produces no metadata labels
+- `IMetadataParser<T>` — Parser contract: `parse(content, context)`, `extractMetadataInfo(data)` hook that returns `MetadataFileInfo` (display labels) derived from already-parsed data. When omitted or returning `null`, the file produces no metadata labels. Optional `parseContentWithFile(raw, file)` combines a host payload with the parsed file and returns the data to draw (see File render with a payload)
 - `IPlatformContext` — Platform abstraction: `fileSystem`, `logger`, `telemetry`, `reactBuildsBasePath`, optional `pluginSettings`
 - `MetadataPluginInfo` — Plugin metadata: `id`, `name`, `author`, `filePatterns`, `priority`
 - `PluginConfig` — Config passed to `getAllVisualizers()`: `pluginSettings?: Record<string, unknown>`
@@ -70,7 +70,22 @@ Message passing replaces global scope data injection for security and flexibilit
 - `RETRY_VISUALIZATION` — User requests re-visualization after error
 - `TELEMETRY_EVENT` — Plugin iframe reports an aggregated usage event (payload: `TelemetryEventPayload`). The host must pass it through `relayTelemetryEvent` (strict validation, rate limit, host-derived `pluginId`); the iframe never sends a plugin id. Only closed-list values and bounded counts are allowed, never prompt text, api names, paths or ids. Emitted by the vibe edit hook via the silent `sendTelemetryToHost` (not exported from the barrel)
 
-`PluginDataResponse<T = unknown>` is generic so plugin code can opt into typing the parsed data: `PluginDataResponse<MyData>`. Default-typed callers continue to work unchanged.
+`PluginDataResponse<T = unknown>` is generic so plugin code can opt into typing the parsed data: `PluginDataResponse<MyData>`. Default-typed callers continue to work unchanged. On a File render with a payload, `data` is what `parseContentWithFile` returned.
+
+### File render with a payload
+
+A host sends a payload (for example a flow debug path) with a File render. The plugin gets the payload together with the parsed file and decides what to draw. VS Code only for now: the web adapter has no entry point for it.
+
+- **Command**: `sf.metadata.viz.showVisualizerData({ callerId, pluginId, filePath, data })`. With `filePath`, `data` is the payload and `pluginId` must name the plugin that renders the file. Without `filePath`, the call is the payload API and nothing changes. The command is registered but not contributed in `package.json`, so it never shows in the palette.
+- **Result**: `{ ok: true, renderId, updateToken }` or `{ ok: false, code }`. Codes are in `visualizer-vscode-ext/src/types/ShowVisualizerData.ts`. `FileRenderFailureCode` lists the four codes that only a call with `filePath` returns. A call with `filePath` never returns `plugin_not_payload_capable`.
+- **Refused before any parse.** The command refuses bad arguments, a caller that is not installed, and a plugin that is unknown, disabled or unavailable. An own `__proto__`, `constructor` or `prototype` key, or nesting deeper than 64 levels, gives `unsafe_payload`. A payload over the size limit gives `payload_too_large`.
+- **Refused before any render.** `file_not_supported` comes back when the file is missing, when no plugin renders it, or when `pluginId` names a different plugin. A payload-only plugin never renders a file. No panel opens, and an open panel keeps what it shows.
+- **No updates.** `sf.metadata.viz.updateVisualizerData` with the token of a File render with a payload returns `update_unsupported`. It checks `renderId` and the token first, so a wrong one still gives `stale_render` or `unauthorized`. The update codes are in `visualizer-vscode-ext/src/types/UpdateVisualizerData.ts`.
+- **Plugin hook**: the framework calls `parser.parseContentWithFile?(raw, file)` after `parse` and `validate`, and the panel draws what it returns. Labels and selectable nodes still come from the file data, and `validate` does not run on the returned data. No hook gives `file_payload_unsupported`. A throw or a `null` or `undefined` return gives `file_payload_rejected`. The file draws alone in both cases, with no error panel. A plugin with both `parseContent` and `parseContentWithFile` gets the first on a call without `filePath` and the second on a call with one.
+- **Lasts one parse.** Save, an outside change, Retry, an autoload file switch and reopening the panel all render without it. A file event that carries the text the render parses, such as the echo of a write made just before the call, does not redraw. That holds even when the event arrives before the render reads the file.
+- **CSP follows what draws.** An applied payload draws under the plugin's `payloadTrustedSources`, like a call without `filePath`. A file drawn alone keeps `trustedSources`.
+- **No text editor is opened**; the panel only. A closed panel opens and takes focus, like Show Visualizer. An open panel is shown without moving focus.
+- Telemetry (`visualization.filePayload.applied` / `.rejected`) never carries the payload, the file path or the file's label. Logs never carry the payload.
 
 **Utilities** (`HostCommunicationUtils.ts` in core-sdk):
 
@@ -335,6 +350,7 @@ Layout: `packages/e2e/web-adapter/` (web-engine suite), `packages/e2e/test-data/
 - The webview is two frames deep: `iframe.webview.ready` > `#active-frame`. Use `visualizerFrame(page)`.
 - CI: `.github/workflows/vscodeE2E.yml` (job `vscode-e2e`) runs on every PR under `xvfb-run`, so no window shows and nothing else in CI needs a display. Optional input `vsix-artifact` tests a packaged VSIX; PRs (`commit.yml`) and releases both pass the Build Extension VSIX. VS Code and the core extension are cached (key rotates weekly).
 - Errors that fail a test (`isWebviewError`): a crash, any error from the webview's origins, and any error with no url (code run in the page). Workbench console noise and VS Code's own webview-shell race (`Found unexpected null`) are ignored.
+- `specs/file-payload-render.e2e.ts` covers `showVisualizerData` with a `filePath`. Published plugins have no `parseContentWithFile` yet, so it covers the refusals, `unsaved_changes` and `file_payload_unsupported`, not a drawn payload.
 - See the `engine-e2e` skill for the harness/bootstrap contract and how to extend it.
 
 ## Conventions

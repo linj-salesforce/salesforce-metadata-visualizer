@@ -127,7 +127,7 @@ describe('registerCommands — sf.metadata.viz.showVisualizerData', () => {
     await expect(result).rejects.toBe(thrown);
     expect(telemetry.sendException).toHaveBeenCalledWith(
       'command.error',
-      expect.objectContaining({ message: 'Payload visualization failed.' }),
+      expect.objectContaining({ message: 'Visualizer command failed.' }),
       {
         commandId: 'sf.metadata.viz.showVisualizerData',
         entryPoint: 'externalExtension',
@@ -237,6 +237,88 @@ describe('registerCommands — sf.metadata.viz.showVisualizerData', () => {
       expect(engine.visualizeDataAndRender).not.toHaveBeenCalled();
     });
   }
+
+  it('returns plugin_not_payload_capable for a plugin that renders only files', async () => {
+    pluginManager.getPluginStatus.mockReturnValue({
+      id: 'flow',
+      origin: 'bundled',
+      availability: 'ready',
+      payloadCapable: false,
+      plugin: {},
+    });
+
+    await expect(
+      handlers.get('sf.metadata.viz.showVisualizerData')!({
+        data: {},
+        pluginId: 'flow',
+        callerId: 'salesforce.salesforcedx-vscode-flow-jam',
+      })
+    ).resolves.toEqual({ ok: false, code: 'plugin_not_payload_capable' });
+
+    expect(engine.visualizeDataAndRender).not.toHaveBeenCalled();
+    expect(telemetry.sendEvent).toHaveBeenCalledWith('visualization.data.rejected', {
+      status: 'invalid',
+      reason: 'plugin_not_payload_capable',
+      claimedCallerId: 'salesforce.salesforcedx-vscode-flow-jam',
+      pluginId: 'flow',
+    });
+  });
+
+  it('returns payload_too_large for data over the size limit', async () => {
+    await expect(
+      handlers.get('sf.metadata.viz.showVisualizerData')!({
+        data: { text: 'x'.repeat(1024 * 1024 + 1) },
+        pluginId: 'flowintent',
+        callerId: 'salesforce.salesforcedx-vscode-flow-jam',
+      })
+    ).resolves.toEqual({ ok: false, code: 'payload_too_large' });
+
+    expect(engine.visualizeDataAndRender).not.toHaveBeenCalled();
+    expect(telemetry.sendEvent).toHaveBeenCalledWith('visualization.data.rejected', {
+      status: 'invalid',
+      reason: 'too_large',
+      claimedCallerId: 'salesforce.salesforcedx-vscode-flow-jam',
+      pluginId: 'flowintent',
+    });
+  });
+
+  it('treats filePath: undefined exactly like no filePath key', async () => {
+    const command = handlers.get('sf.metadata.viz.showVisualizerData')!;
+    const submissions: Array<Record<string, unknown>> = [
+      {
+        data: { kind: 'intent' },
+        pluginId: 'flowintent',
+        callerId: 'salesforce.salesforcedx-vscode-flow-jam',
+      },
+      { data: {}, pluginId: 'flowintent' },
+    ];
+    const submitAll = async (extra: Record<string, unknown>) => {
+      telemetry.sendEvent.mockClear();
+      engine.visualizeDataAndRender.mockClear();
+      const results: unknown[] = [];
+      for (const submission of submissions) {
+        results.push(await command({ ...submission, ...extra }));
+      }
+      return {
+        results,
+        events: telemetry.sendEvent.mock.calls.map(([name, properties]: unknown[]) => [
+          name,
+          properties,
+        ]),
+        renders: [...engine.visualizeDataAndRender.mock.calls],
+      };
+    };
+
+    const withoutKey = await submitAll({});
+    const withUndefined = await submitAll({ filePath: undefined });
+
+    expect(withUndefined).toEqual(withoutKey);
+    expect(withoutKey.results).toEqual([
+      { ok: true, renderId: 'r1', updateToken: UPDATE_TOKEN },
+      { ok: false, code: 'invalid_arguments' },
+    ]);
+    expect(withoutKey.renders).toHaveLength(1);
+  });
 
   const payloadAllowlistCases: Array<readonly [string, Record<string, unknown>]> = [
     ['missing', {}],
@@ -474,7 +556,7 @@ describe('registerCommands — sf.metadata.viz.showVisualizerData', () => {
     await expect(result).rejects.toBe(thrown);
     expect(telemetry.sendException).toHaveBeenCalledWith(
       'command.error',
-      expect.objectContaining({ message: 'Payload visualization failed.' }),
+      expect.objectContaining({ message: 'Visualizer command failed.' }),
       {
         commandId: 'sf.metadata.viz.updateVisualizerData',
         entryPoint: 'externalExtension',
@@ -498,6 +580,302 @@ describe('registerCommands — sf.metadata.viz.showVisualizerData', () => {
     await expect(result).rejects.toBe(thrown);
     expect(telemetry.sendException).toHaveBeenCalledWith('command.error', thrown, {
       commandId: 'sf.metadata.viz.listPlugins',
+    });
+  });
+
+  describe('with filePath: a file render with a payload', () => {
+    const CALLER_ID = 'salesforce.salesforcedx-vscode-flow-jam';
+    const FLOW_PATH = 'force-app/main/default/flows/Route_Support_Case.flow-meta.xml';
+    let logger: any;
+
+    const showFileWithPayload = (arg?: unknown) =>
+      handlers.get('sf.metadata.viz.showVisualizerData')!(arg);
+    const validArgs = (overrides: Record<string, unknown> = {}) => ({
+      callerId: CALLER_ID,
+      pluginId: 'flow',
+      filePath: FLOW_PATH,
+      data: { elements: [{ name: 'Decision', note: 'secret note' }] },
+      ...overrides,
+    });
+    const withDescriptor = (key: string, descriptor: PropertyDescriptor) => {
+      const envelope = validArgs();
+      Object.defineProperty(envelope, key, descriptor);
+      return envelope;
+    };
+    const nestedTooDeep = (): unknown => {
+      let value: Record<string, unknown> = {};
+      for (let depth = 0; depth < 70; depth++) {
+        value = { child: value };
+      }
+      return value;
+    };
+
+    beforeEach(() => {
+      logger = { warn: jest.fn(), info: jest.fn() };
+      engine.getLogger.mockReturnValue(logger);
+      engine.visualizeFileWithPayloadAndRender = jest
+        .fn()
+        .mockResolvedValue({ ok: true, renderId: 'r2', updateToken: UPDATE_TOKEN });
+      (vscode.workspace as any).workspaceFolders = [
+        { uri: { toString: () => 'file:///workspace/project' } },
+      ];
+    });
+
+    afterEach(() => {
+      (vscode.workspace as any).workspaceFolders = [];
+    });
+
+    it('renders the workspace file with a detached snapshot of data as the payload', async () => {
+      const payload = { elements: [{ name: 'Decision' }] };
+
+      const result = await showFileWithPayload(
+        validArgs({ data: payload, callerId: ` ${CALLER_ID} ` })
+      );
+
+      expect(result).toEqual({ ok: true, renderId: 'r2', updateToken: UPDATE_TOKEN });
+      expect(engine.visualizeFileWithPayloadAndRender).toHaveBeenCalledWith(
+        expect.objectContaining({ path: `file:///workspace/project/${FLOW_PATH}` }),
+        expect.objectContaining({ fsPath: '/ext' }),
+        {
+          pluginId: 'flow',
+          payload: { elements: [{ name: 'Decision' }] },
+          claimedCallerId: CALLER_ID,
+        }
+      );
+      const sent = engine.visualizeFileWithPayloadAndRender.mock.calls[0][2].payload;
+      payload.elements[0].name = 'Changed after submit';
+      expect(sent).not.toBe(payload);
+      expect(sent).toEqual({ elements: [{ name: 'Decision' }] });
+      expect(engine.visualizeDataAndRender).not.toHaveBeenCalled();
+    });
+
+    it('opens no text editor', async () => {
+      const showTextDocument = jest.fn();
+      (vscode.window as any).showTextDocument = showTextDocument;
+
+      await showFileWithPayload(validArgs());
+
+      expect(showTextDocument).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'file_not_supported',
+      'unsaved_changes',
+      'file_payload_unsupported',
+      'file_payload_rejected',
+      'superseded',
+      'cancelled',
+      'plugin_error',
+    ])('returns the engine outcome %s', async (code) => {
+      engine.visualizeFileWithPayloadAndRender.mockResolvedValueOnce({ ok: false, code });
+
+      await expect(showFileWithPayload(validArgs())).resolves.toEqual({ ok: false, code });
+    });
+
+    it.each([true, false])(
+      'never refuses with plugin_not_payload_capable (payloadCapable: %s): the engine decides whether the plugin renders the file',
+      async (payloadCapable) => {
+        pluginManager.getPluginStatus.mockReturnValue({
+          id: 'flowintent',
+          origin: 'bundled',
+          availability: 'ready',
+          payloadCapable,
+          plugin: {},
+        });
+        engine.visualizeFileWithPayloadAndRender.mockResolvedValueOnce({
+          ok: false,
+          code: 'file_not_supported',
+        });
+
+        await expect(showFileWithPayload(validArgs({ pluginId: 'flowintent' }))).resolves.toEqual({
+          ok: false,
+          code: 'file_not_supported',
+        });
+
+        expect(engine.visualizeFileWithPayloadAndRender).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.anything(),
+          expect.objectContaining({ pluginId: 'flowintent' })
+        );
+      }
+    );
+
+    it.each([
+      [
+        'a missing data key',
+        { callerId: CALLER_ID, pluginId: 'flow', filePath: FLOW_PATH },
+        'invalid_arguments',
+      ],
+      [
+        'a missing callerId key',
+        { pluginId: 'flow', filePath: FLOW_PATH, data: {} },
+        'invalid_arguments',
+      ],
+      [
+        'a missing pluginId key',
+        { callerId: CALLER_ID, filePath: FLOW_PATH, data: {} },
+        'invalid_arguments',
+      ],
+      ['a null data', validArgs({ data: null }), 'invalid_arguments'],
+      ['an undefined data', validArgs({ data: undefined }), 'invalid_arguments'],
+      ['an empty callerId', validArgs({ callerId: '  ' }), 'invalid_arguments'],
+      ['an over-long callerId', validArgs({ callerId: 'c'.repeat(129) }), 'invalid_arguments'],
+      ['an over-long pluginId', validArgs({ pluginId: 'p'.repeat(129) }), 'invalid_arguments'],
+      ['an empty filePath', validArgs({ filePath: '' }), 'invalid_arguments'],
+      ['a non-string filePath', validArgs({ filePath: 42 }), 'invalid_arguments'],
+      ['a null filePath', validArgs({ filePath: null }), 'invalid_arguments'],
+      [
+        'an accessor filePath',
+        withDescriptor('filePath', { get: () => FLOW_PATH, enumerable: true }),
+        'invalid_arguments',
+      ],
+      [
+        'a non-enumerable filePath',
+        withDescriptor('filePath', { value: FLOW_PATH, enumerable: false }),
+        'invalid_arguments',
+      ],
+      [
+        'an accessor on the envelope',
+        withDescriptor('data', { get: () => ({}), enumerable: true }),
+        'unsafe_payload',
+      ],
+      [
+        'an own __proto__ key in data',
+        validArgs({ data: JSON.parse('{"__proto__": {"polluted": true}}') }),
+        'unsafe_payload',
+      ],
+      ['data nested too deep', validArgs({ data: nestedTooDeep() }), 'unsafe_payload'],
+      [
+        'data over the size limit',
+        validArgs({ data: { text: 'x'.repeat(1024 * 1024 + 1) } }),
+        'payload_too_large',
+      ],
+    ])('refuses %s with %s and never renders', async (_label, arg, code) => {
+      await expect(showFileWithPayload(arg)).resolves.toEqual({ ok: false, code });
+
+      expect(engine.visualizeFileWithPayloadAndRender).not.toHaveBeenCalled();
+      expect(engine.visualizeDataAndRender).not.toHaveBeenCalled();
+      expect(telemetry.sendEvent).toHaveBeenCalledTimes(1);
+      expect(telemetry.sendEvent).toHaveBeenCalledWith(
+        'visualization.filePayload.rejected',
+        expect.objectContaining({ reason: code })
+      );
+    });
+
+    it('refuses a caller that is not an installed extension', async () => {
+      (vscode.extensions.getExtension as jest.Mock).mockReturnValue(undefined);
+
+      await expect(showFileWithPayload(validArgs({ callerId: 'unknown.caller' }))).resolves.toEqual(
+        {
+          ok: false,
+          code: 'caller_not_installed',
+        }
+      );
+
+      expect(engine.visualizeFileWithPayloadAndRender).not.toHaveBeenCalled();
+      expect(telemetry.sendEvent).toHaveBeenCalledWith('visualization.filePayload.rejected', {
+        claimedCallerId: 'unknown.caller',
+        reason: 'caller_not_installed',
+      });
+    });
+
+    for (const [status, code] of statusCases) {
+      it(`refuses with the authoritative ${code} status`, async () => {
+        pluginManager.getPluginStatus.mockReturnValue(status);
+
+        await expect(showFileWithPayload(validArgs())).resolves.toEqual({ ok: false, code });
+
+        expect(engine.visualizeFileWithPayloadAndRender).not.toHaveBeenCalled();
+        expect(telemetry.sendEvent).toHaveBeenCalledWith('visualization.filePayload.rejected', {
+          claimedCallerId: CALLER_ID,
+          reason: code,
+        });
+      });
+    }
+
+    it('refuses a relative filePath when there is no workspace folder', async () => {
+      (vscode.workspace as any).workspaceFolders = [];
+
+      await expect(showFileWithPayload(validArgs())).resolves.toEqual({
+        ok: false,
+        code: 'invalid_arguments',
+      });
+
+      expect(engine.visualizeFileWithPayloadAndRender).not.toHaveBeenCalled();
+      expect(telemetry.sendEvent).toHaveBeenCalledWith('visualization.filePayload.rejected', {
+        claimedCallerId: CALLER_ID,
+        reason: 'invalid_arguments',
+      });
+    });
+
+    it('keeps payload mode for an argument that is not a plain envelope, even with filePath', async () => {
+      const customPrototype = Object.assign(Object.create({ inherited: true }), validArgs());
+
+      await expect(showFileWithPayload(customPrototype)).resolves.toEqual({
+        ok: false,
+        code: 'unsafe_payload',
+      });
+
+      expect(engine.visualizeFileWithPayloadAndRender).not.toHaveBeenCalled();
+      expect(telemetry.sendEvent).toHaveBeenCalledWith('visualization.data.rejected', {
+        status: 'invalid',
+        reason: 'unsafe_shape',
+      });
+    });
+
+    it('keeps the payload and the path out of telemetry and logs', async () => {
+      const secret = { note: 'secret note' };
+      const secretPath = 'force-app/main/default/flows/Secret_Flow.flow-meta.xml';
+      const submit = (data: unknown) =>
+        showFileWithPayload(validArgs({ data, filePath: secretPath }));
+      (vscode.extensions.getExtension as jest.Mock).mockReturnValueOnce(undefined);
+      await submit(secret);
+      await submit({ secret, deep: nestedTooDeep() });
+      await submit({ secret, text: 'x'.repeat(1024 * 1024) });
+      await submit(secret);
+      engine.visualizeFileWithPayloadAndRender.mockRejectedValueOnce(
+        new Error('secret note in error')
+      );
+      await expect(submit(secret)).rejects.toThrow();
+
+      const recorded = JSON.stringify([
+        telemetry.sendEvent.mock.calls,
+        telemetry.sendException.mock.calls,
+        logger.warn.mock.calls,
+        logger.info.mock.calls,
+      ]);
+      expect(recorded).not.toMatch(/secret/i);
+      expect(telemetry.sendException).toHaveBeenCalledWith(
+        'command.error',
+        expect.objectContaining({ message: 'Visualizer command failed.' }),
+        {
+          commandId: 'sf.metadata.viz.showVisualizerData',
+          entryPoint: 'externalExtension',
+          pluginId: 'flow',
+          claimedCallerId: CALLER_ID,
+        }
+      );
+    });
+
+    it('passes update_unsupported through updateVisualizerData without parsing the data', async () => {
+      engine.authorizePayloadUpdate.mockReturnValueOnce({
+        ok: false,
+        code: 'update_unsupported',
+      });
+
+      await expect(
+        handlers.get('sf.metadata.viz.updateVisualizerData')!({
+          renderId: 'r2',
+          updateToken: UPDATE_TOKEN,
+          data: {},
+        })
+      ).resolves.toEqual({ ok: false, code: 'update_unsupported' });
+
+      expect(engine.updateVisualizerData).not.toHaveBeenCalled();
+      expect(telemetry.sendEvent).toHaveBeenCalledWith('visualization.data.rejected', {
+        status: 'invalid',
+        reason: 'update_unsupported',
+      });
     });
   });
 });

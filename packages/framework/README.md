@@ -104,8 +104,14 @@ class VisualizationEngine {
   /**
    * Visualize and render a metadata file.
    * Returns null on errors (errors reported to ErrorManager).
+   * With options.payload, the parser's parseContentWithFile hook combines it with the file,
+   * and result.payloadOutcome reports applied, unsupported or rejected.
    */
-  async visualize<T = unknown>(filePath: string): Promise<FileVisualizationResult<T> | null>;
+  async visualize<T = unknown>(
+    filePath: string,
+    invocationId?: string,
+    options?: { payload?: unknown }
+  ): Promise<FileVisualizationResult<T> | null>;
 
   /** Visualize an in-memory payload with a payload-only plugin selected by id. */
   async visualizeData<T = unknown>(
@@ -373,6 +379,7 @@ import type {
   FileVisualizationResult,
   PayloadVisualizationResult,
   VisualizeDataOutcome,
+  FilePayloadOutcome,
   RenderedContent,
   HtmlVizConfig,
   ErrorListener,

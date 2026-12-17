@@ -14,6 +14,7 @@ import { VisualizationMode } from '../../types/VisualizationMode';
 (vscode.workspace as any).onDidChangeTextDocument = jest.fn();
 
 describe('registerListeners — automatic file render causes', () => {
+  const PARSED_TEXT = '<Flow/>';
   let context: any;
   let engine: any;
   let telemetry: any;
@@ -46,6 +47,7 @@ describe('registerListeners — automatic file render causes', () => {
     context = { subscriptions: [], extensionUri: vscode.Uri.file('/ext') };
     engine = {
       activeVizPaths: [],
+      isParsedText: jest.fn(async (_filePath: string, text: string) => text === PARSED_TEXT),
       canVisualize: jest.fn().mockReturnValue(true),
       visualizeAndRender: jest.fn().mockResolvedValue(undefined),
       getConfig: jest.fn(() => ({ get: jest.fn(() => true) })),
@@ -190,7 +192,9 @@ describe('registerListeners — automatic file render causes', () => {
     const uri = vscode.Uri.file('/dependency.xml');
     engine.activeVizPaths = [uri.fsPath];
 
-    await textChangeHandler({ document: { fileName: uri.fsPath, uri } });
+    await textChangeHandler({
+      document: { fileName: uri.fsPath, uri, getText: () => '<Flow>edited</Flow>' },
+    });
     await jest.runOnlyPendingTimersAsync();
 
     expect(engine.visualizeAndRender).toHaveBeenCalledWith(
@@ -200,5 +204,18 @@ describe('registerListeners — automatic file render causes', () => {
       undefined,
       'textChangeRefresh'
     );
+  });
+
+  it('does not refresh when the document holds the text the panel already parsed', async () => {
+    const uri = vscode.Uri.file('/flow.xml');
+    engine.activeVizPaths = [uri.fsPath];
+
+    await textChangeHandler({
+      document: { fileName: uri.fsPath, uri, getText: () => PARSED_TEXT },
+    });
+    await jest.runOnlyPendingTimersAsync();
+
+    expect(engine.isParsedText).toHaveBeenCalledWith(uri.fsPath, PARSED_TEXT);
+    expect(engine.visualizeAndRender).not.toHaveBeenCalled();
   });
 });

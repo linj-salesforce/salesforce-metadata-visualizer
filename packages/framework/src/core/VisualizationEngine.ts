@@ -60,7 +60,7 @@ export interface RenderedContent {
 interface BaseVisualizationResult<T> {
   /** The plugin that handled the visualization */
   plugin: RegisteredPlugin<T>;
-  /** Parsed metadata data */
+  /** The data that draws */
   data: T;
   /** Validation result (if validation was performed) */
   validation?: ValidationResult;
@@ -79,11 +79,24 @@ interface BaseVisualizationResult<T> {
   selectableNodes?: SelectableNode[];
 }
 
+/**
+ * What happened to the payload sent with a File render. A payload never fails the render.
+ * - `applied`: `result.data` is what the parser's `parseContentWithFile` hook returned.
+ * - `unsupported`: the parser has no `parseContentWithFile` hook. `result.data` is the file.
+ * - `rejected`: the hook threw or returned no data. `result.data` is the file.
+ */
+export type FilePayloadOutcome =
+  | { status: 'applied' }
+  | { status: 'unsupported' }
+  | { status: 'rejected' };
+
 /** Result produced by the production file-backed visualization path. */
 export interface FileVisualizationResult<T = unknown> extends BaseVisualizationResult<T> {
   source: { kind: 'file'; filePath: string };
   /** Extended metadata information is meaningful only for file-backed metadata. */
   metadata?: MetadataFileInfo;
+  /** Absent when the caller sent no payload. */
+  payloadOutcome?: FilePayloadOutcome;
 }
 
 /** Result produced by the by-id in-memory payload path. */
@@ -159,11 +172,16 @@ export class VisualizationEngine {
    * Does not throw errors - returns result with success flag.
    *
    * @param filePath - Path to metadata file
+   * @param options.payload - Optional payload for this render only, passed with
+   *   the parsed file to the parser's `parseContentWithFile` hook. Its outcome is
+   *   returned in-band and never reported to ErrorManager, so a bad payload cannot
+   *   hide the file.
    * @returns Complete visualization result (success or failure)
    */
   async visualize<T = unknown>(
     filePath: string,
-    invocationId?: string
+    invocationId?: string,
+    options?: { payload?: unknown }
   ): Promise<FileVisualizationResult<T> | null> {
     const telemetry = this.context.telemetry.createChild({ component: 'VisualizationEngine' });
     const fileExtension = this.context.fileSystem.extname(filePath) || 'unknown';
@@ -206,7 +224,7 @@ export class VisualizationEngine {
 
       // 3. Parse the metadata file (version info always provided)
       this.logger.debug('Parsing metadata...');
-      const data = await telemetry.withSpan(
+      const fileData = await telemetry.withSpan(
         'visualization.parse',
         async (parseSpan) => {
           parseSpan.setAttribute('pluginId', pluginId);
@@ -219,7 +237,7 @@ export class VisualizationEngine {
       // the optional `extractMetadataInfo` hook. Plugins that don't implement
       // the hook simply produce no metadata — the framework no longer does a
       // second file read.
-      const metadata = this.extractMetadataInfoFromParser(plugin, data);
+      const metadata = this.extractMetadataInfoFromParser(plugin, fileData);
 
       // 3c. SelectionGraph (vibe-edit): project the parsed data into normalized
       // selectable nodes if the parser opts in via `getSelectableNodes()`. This
@@ -227,13 +245,13 @@ export class VisualizationEngine {
       // returned result and decide whether their feature gates allow exposing
       // them. A throwing or absent hook simply yields no nodes (feature stays
       // off) rather than failing the whole visualization.
-      const selectableNodes = this.computeSelectableNodes(plugin, data);
+      const selectableNodes = this.computeSelectableNodes(plugin, fileData);
 
       // 4. Validate if validator is provided
       let validation: ValidationResult | undefined;
       if (plugin.parser.validate) {
         this.logger.debug('Validating parsed data...');
-        validation = plugin.parser.validate(data);
+        validation = plugin.parser.validate(fileData);
         if (!validation.valid && validation.errors.length > 0) {
           this.logger.error('Validation errors found:', validation.errors);
           span.setAttribute('hasValidationErrors', 'true');
@@ -255,6 +273,13 @@ export class VisualizationEngine {
         }
       }
 
+      // 4b. Combine the caller's payload with the file when one was sent.
+      const combined =
+        options?.payload === undefined
+          ? undefined
+          : await this.combineWithPayload(plugin, options.payload, fileData);
+      const data = combined ? combined.data : fileData;
+
       // 5. Render visualization
       this.logger.debug('Rendering visualization...');
       const rendered = await this.renderVisualization(plugin, data);
@@ -275,6 +300,7 @@ export class VisualizationEngine {
         rendered,
         metadata: metadata || undefined,
         selectableNodes,
+        ...(combined && { payloadOutcome: combined.outcome }),
       };
     } catch (error) {
       this.logger.error(`Failed to visualize ${filePath}:`, error);
@@ -654,6 +680,37 @@ export class VisualizationEngine {
       );
       return undefined;
     }
+  }
+
+  /**
+   * Run the parser's optional `parseContentWithFile` hook on a host payload and
+   * the parsed file. A hook that throws or returns no data rejects only the
+   * payload, so the file still draws. `validate` is not run on the result.
+   *
+   * @private
+   */
+  private async combineWithPayload<T>(
+    plugin: RegisteredPlugin<T>,
+    raw: unknown,
+    file: T
+  ): Promise<{ data: T; outcome: FilePayloadOutcome }> {
+    const combine = plugin.parser.parseContentWithFile;
+    if (!combine) {
+      return { data: file, outcome: { status: 'unsupported' } };
+    }
+    let reason: 'threw' | 'returned no data';
+    try {
+      const data = await combine.call(plugin.parser, raw, file);
+      if (data !== null && data !== undefined) {
+        return { data, outcome: { status: 'applied' } };
+      }
+      reason = 'returned no data';
+    } catch {
+      // The log names the reason only: the payload and the error message can carry customer content.
+      reason = 'threw';
+    }
+    this.logger.warn(`Plugin ${plugin.metadata.id} rejected the payload (${reason})`);
+    return { data: file, outcome: { status: 'rejected' } };
   }
 
   /**

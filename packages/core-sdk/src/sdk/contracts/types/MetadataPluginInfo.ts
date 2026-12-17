@@ -102,6 +102,10 @@ export interface MetadataPluginInfo {
    * {@link trustedSources}. Leaving it absent gives payload webviews the strict
    * default CSP. This limits accidental webview egress; it is not a sandbox for
    * malicious plugin package code, which already executes in the extension host.
+   *
+   * It also applies to a file render whose payload the plugin applied with
+   * `parseContentWithFile`. A file drawn without its payload keeps
+   * {@link trustedSources}.
    */
   payloadTrustedSources?: TrustedSources;
 }

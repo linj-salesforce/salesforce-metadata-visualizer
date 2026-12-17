@@ -161,12 +161,16 @@ export function registerListeners(
   const onDidChangeTextDocument = vscode.workspace.onDidChangeTextDocument(async (e) => {
     const document = e.document;
     // Show loading only if the panel is showing visualization
-    // of the current file or its dependencies
+    // of the current file or its dependencies, and not for the text it already parsed
     if (
       engine.canVisualize(document.fileName) &&
       engine.activeVizPaths.some((path) => path === document.fileName)
     ) {
+      const text = document.getText();
       setTimeout(async () => {
+        if (await engine.isParsedText(document.fileName, text)) {
+          return;
+        }
         await engine.visualizeAndRender(
           document.uri,
           context.extensionUri,

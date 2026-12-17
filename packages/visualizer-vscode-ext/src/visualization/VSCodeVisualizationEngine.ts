@@ -12,6 +12,7 @@ import {
   VisualizationResult,
   PluginManager,
   VisualizeDataOutcome,
+  type FilePayloadOutcome,
 } from '@salesforce/metadata-visualizer-core';
 import {
   IPlatformContext,
@@ -37,18 +38,40 @@ import { VisualizerModeFactory } from './modes';
 import { VisualizerConfigStore } from '../utils/VisualizerConfigStore';
 import { VisualizerFileSystem } from '../adapters/VisualizerFileSystem';
 import { ErrorTemplate } from './webview/templates/ErrorTemplate';
-import { ShowVisualizerDataResult } from '../types/ShowVisualizerData';
+import {
+  ShowVisualizerDataResult,
+  type ShowVisualizerDataFailureCode,
+} from '../types/ShowVisualizerData';
 import { UpdateVisualizerDataResult } from '../types/UpdateVisualizerData';
 import { PayloadTelemetryEvent } from '../telemetry/payloadTelemetry';
+import { FilePayloadTelemetryEvent } from '../telemetry/filePayloadTelemetry';
 
+// A file target carries a payload only when visualizeFileWithPayloadAndRender
+// created it. Every refresh builds a fresh target, so the payload lasts for
+// one parse.
 type RenderTarget =
-  | { kind: 'file'; filePath: string; renderId: string }
+  | { kind: 'file'; filePath: string; renderId: string; payload?: unknown }
   | { kind: 'payload'; pluginId: string; renderId: string; claimedCallerId: string };
 type RenderRequest =
-  | { kind: 'file'; filePath: string }
+  | { kind: 'file'; filePath: string; payload?: unknown }
   | { kind: 'payload'; pluginId: string; claimedCallerId: string };
+type FileRenderRequest = Extract<RenderRequest, { kind: 'file' }>;
 export type RenderCause = 'manual' | 'autoload' | 'saveRefresh' | 'textChangeRefresh' | 'retry';
 export type FileRenderOutcome = 'success' | 'failed' | 'superseded' | 'disposed';
+
+/**
+ * How a File render ended, in the detail the file-with-payload entry point needs.
+ * `payloadApplied` is a paint with the payload applied: the only outcome that
+ * keeps its update token.
+ */
+type FileRenderResult =
+  | { kind: 'payloadApplied'; pluginId: string; renderId: string; updateToken: string }
+  | { kind: 'painted'; pluginId: string; payloadOutcome?: FilePayloadOutcome }
+  | { kind: 'unsupported' }
+  | { kind: 'unsaved' }
+  | { kind: 'failed' }
+  | { kind: 'superseded' }
+  | { kind: 'disposed' };
 
 type StoredPluginDataContext = Pick<
   PluginDataResponse,
@@ -68,6 +91,12 @@ interface RenderTicket {
   target: RenderTarget;
   updateToken?: Buffer;
   invalidatedBy?: 'superseded' | 'disposed';
+  /**
+   * The file's text, read before the parse so a write during the parse still redraws.
+   * A file render settles it once: with the text it read, or `undefined` when it stopped first.
+   */
+  sourceText: Promise<string | undefined>;
+  settleSourceText: (text: string | undefined) => void;
 }
 
 type RenderTransition =
@@ -123,6 +152,34 @@ function getSafeErrorName(error: unknown): string {
 
 function generateSessionId(): string {
   return `${SESSION_ID_PREFIX}_${randomUUID()}`;
+}
+
+const UNPAINTED_FILE_PAYLOAD_RESULT_CODES: Record<
+  Exclude<FileRenderResult['kind'], 'payloadApplied' | 'painted'>,
+  ShowVisualizerDataFailureCode
+> = {
+  unsupported: 'file_not_supported',
+  unsaved: 'unsaved_changes',
+  failed: 'plugin_error',
+  superseded: 'superseded',
+  disposed: 'cancelled',
+};
+
+function toFilePayloadResult(outcome: FileRenderResult): ShowVisualizerDataResult {
+  switch (outcome.kind) {
+    case 'payloadApplied':
+      return { ok: true, renderId: outcome.renderId, updateToken: outcome.updateToken };
+    case 'painted':
+      return {
+        ok: false,
+        code:
+          outcome.payloadOutcome?.status === 'rejected'
+            ? 'file_payload_rejected'
+            : 'file_payload_unsupported',
+      };
+    default:
+      return { ok: false, code: UNPAINTED_FILE_PAYLOAD_RESULT_CODES[outcome.kind] };
+  }
 }
 
 /**
@@ -200,6 +257,21 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
   }
 
   /**
+   * Whether `text` is the text the current render of `filePath` parses. VS Code can
+   * report a write made just before a render while that render runs or after it painted,
+   * and redrawing the same text would drop a payload. Waits for the render to read the
+   * file, so a report that arrives before the read is still compared with what it parses.
+   */
+  async isParsedText(filePath: string, text: string): Promise<boolean> {
+    const ticket = this.currentTicket;
+    if (ticket?.target.kind !== 'file' || ticket.target.filePath !== filePath) {
+      return false;
+    }
+    const sourceText = await ticket.sourceText;
+    return ticket === this.currentTicket && sourceText === text;
+  }
+
+  /**
    * Get the VS Code logger instance
    */
   getLogger(): ILogger {
@@ -221,7 +293,12 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
   }
 
   private beginRender(target: RenderRequest, cause: RenderCause = 'manual'): RenderTicket {
-    const updateToken = target.kind === 'payload' ? randomBytes(UPDATE_TOKEN_BYTES) : undefined;
+    // A File render with a payload gets a token so that updateVisualizerData can
+    // tell its owner `update_unsupported` instead of `unauthorized`.
+    const updateToken =
+      target.kind === 'payload' || target.payload !== undefined
+        ? randomBytes(UPDATE_TOKEN_BYTES)
+        : undefined;
     const previousTarget = this.currentTarget;
     const previousState = this.renderState.kind;
     const isSameFileRefresh =
@@ -238,11 +315,21 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     }
     const generation = ++this.generation;
     const nextTarget = { ...target, renderId: randomUUID() } as RenderTarget;
+    let settleSourceText!: (text: string | undefined) => void;
+    const sourceText = new Promise<string | undefined>((resolve) => {
+      settleSourceText = resolve;
+    });
+    const ticket: RenderTicket = {
+      generation,
+      target: nextTarget,
+      updateToken,
+      sourceText,
+      settleSourceText,
+    };
     // Keep the last painted dependency set alive while the same file refreshes.
     // Text changes during the refresh must still be able to schedule a newer
     // generation. Source changes clear it immediately to avoid refreshing a
     // file that is no longer represented by the panel.
-    const ticket: RenderTicket = { generation, target: nextTarget, updateToken };
     if (!isSameFileRefresh) {
       this.vizWatcher.dispose();
     }
@@ -381,11 +468,140 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     existingPanel?: vscode.WebviewPanel,
     cause: RenderCause = 'manual'
   ): Promise<FileRenderOutcome> {
-    if (this.disposed) {
-      return 'disposed';
+    const outcome = await this.renderFile(
+      { kind: 'file', filePath: documentUri.fsPath },
+      extensionUri,
+      mode,
+      existingPanel,
+      cause
+    );
+    switch (outcome.kind) {
+      case 'payloadApplied':
+      case 'painted':
+      case 'unsupported':
+      case 'unsaved':
+        return 'success';
+      default:
+        return outcome.kind;
     }
-    const filePath = documentUri.fsPath;
-    const request = this.beginRender({ kind: 'file', filePath }, cause);
+  }
+
+  /**
+   * Render a file with a payload from another extension, for this parse only.
+   *
+   * Same as a manual {@link visualizeAndRender} in Pro Code mode, except that the
+   * payload goes with the parsed file to the plugin's `parseContentWithFile` hook,
+   * and the panel draws what the hook returns. A missing or failing hook still
+   * paints the file without the payload, and the result says so.
+   * Results never carry error detail. Opens no text editor.
+   *
+   * Refuses with `file_not_supported`, before any render, unless `pluginId` is
+   * the plugin that renders the file and the file exists.
+   *
+   * @param documentUri - URI of the file to render
+   * @param extensionUri - URI of the extension
+   * @param options.pluginId - Plugin the caller expects to render the file
+   * @param options.payload - Detached, validated payload snapshot
+   * @param options.claimedCallerId - Caller id, used for telemetry only
+   */
+  async visualizeFileWithPayloadAndRender(
+    documentUri: vscode.Uri,
+    extensionUri: vscode.Uri,
+    options: { pluginId: string; payload: unknown; claimedCallerId: string }
+  ): Promise<ShowVisualizerDataResult> {
+    const outcome = await this.renderFileWithPayload(
+      documentUri.fsPath,
+      extensionUri,
+      options.pluginId,
+      options.payload
+    );
+    const result = toFilePayloadResult(outcome);
+    const properties = {
+      ...((outcome.kind === 'payloadApplied' || outcome.kind === 'painted') && {
+        pluginId: outcome.pluginId,
+      }),
+      claimedCallerId: options.claimedCallerId,
+    };
+    if (result.ok) {
+      this.telemetry.sendEvent(FilePayloadTelemetryEvent.APPLIED, properties);
+    } else {
+      this.telemetry.sendEvent(FilePayloadTelemetryEvent.REJECTED, {
+        ...properties,
+        reason: result.code,
+      });
+    }
+    return result;
+  }
+
+  private async renderFileWithPayload(
+    filePath: string,
+    extensionUri: vscode.Uri,
+    pluginId: string,
+    payload: unknown
+  ): Promise<FileRenderResult> {
+    if (this.disposed) {
+      return { kind: 'disposed' };
+    }
+    if (
+      this.pluginManager.findVisualizerPluginForFile(filePath)?.metadata.id !== pluginId ||
+      !(await this.fileSystem.exists(filePath))
+    ) {
+      return { kind: 'unsupported' };
+    }
+    return this.renderFile(
+      { kind: 'file', filePath, payload },
+      extensionUri,
+      VisualizationMode.PRO_CODE,
+      undefined,
+      'manual'
+    );
+  }
+
+  /** Owns the render's update token: revokes it unless the outcome is `payloadApplied`. */
+  private async renderFile(
+    fileRequest: FileRenderRequest,
+    extensionUri: vscode.Uri,
+    mode: VisualizationMode,
+    existingPanel: vscode.WebviewPanel | undefined,
+    cause: RenderCause
+  ): Promise<FileRenderResult> {
+    if (this.disposed) {
+      return { kind: 'disposed' };
+    }
+    const request = this.beginRender(fileRequest, cause);
+    let capabilityIssued = false;
+    try {
+      const outcome = await this.paintFile(request, fileRequest, extensionUri, mode, existingPanel);
+      if (outcome.kind !== 'painted' || outcome.payloadOutcome?.status !== 'applied') {
+        return outcome;
+      }
+      const updateToken = request.updateToken;
+      if (!updateToken || !this.isCurrentRender(request)) {
+        return { kind: this.outcomeFor(request) };
+      }
+      capabilityIssued = true;
+      return {
+        kind: 'payloadApplied',
+        pluginId: outcome.pluginId,
+        renderId: request.target.renderId,
+        updateToken: updateToken.toString('base64url'),
+      };
+    } finally {
+      request.settleSourceText(undefined);
+      if (!capabilityIssued) {
+        this.revokeUpdateCapability(request);
+      }
+    }
+  }
+
+  private async paintFile(
+    request: RenderTicket,
+    fileRequest: FileRenderRequest,
+    extensionUri: vscode.Uri,
+    mode: VisualizationMode,
+    existingPanel: vscode.WebviewPanel | undefined
+  ): Promise<Exclude<FileRenderResult, { kind: 'payloadApplied' }>> {
+    const { filePath } = fileRequest;
     this.vsCodeLogger.info(
       `Visualizing and rendering: ${filePath} (mode: ${mode}${existingPanel ? ', using existing panel' : ''})`
     );
@@ -401,7 +617,7 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     // 4. Without adding this directory to localResourceRoots, the webview will block loading those assets
     const pluginsReactBuildUri = await this.findPluginsReactBuildUri();
     if (!this.isCurrentRender(request)) {
-      return this.outcomeFor(request);
+      return { kind: this.outcomeFor(request) };
     }
 
     if (pluginsReactBuildUri) {
@@ -452,21 +668,21 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     if (!this.canVisualize(filePath)) {
       await this.handleUnsupportedFile(host, filePath);
       if (!this.isCurrentRender(request)) {
-        return this.outcomeFor(request);
+        return { kind: this.outcomeFor(request) };
       }
       this.transition({ kind: 'paint', view: 'unsupported', target: request.target, host });
-      return 'success';
+      return { kind: 'unsupported' };
     }
 
     // The dirty-file template is likewise a file-side paint that short-circuits before
     // displayVisualization, so it clears the preview flag at its paint too.
     if (await this.isDocumentDirty(filePath)) {
       if (!this.isCurrentRender(request)) {
-        return this.outcomeFor(request);
+        return { kind: this.outcomeFor(request) };
       }
       host.showUnsavedChanges();
       this.transition({ kind: 'paint', view: 'unsaved', target: request.target, host });
-      return 'success';
+      return { kind: 'unsaved' };
     }
 
     host.showLoading('Loading visualization...');
@@ -476,11 +692,20 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
       'Visualizing metadata (Framework handles parsing, validation, and rendering)...'
     );
 
+    request.settleSourceText((await this.fileSystem.readFile(filePath)).data);
+    if (!this.isCurrentRender(request)) {
+      return { kind: this.outcomeFor(request) };
+    }
+
     // Call framework's visualize method (handles errors internally)
-    const result = await this.visualize(filePath, request.target.renderId);
+    const { payload } = fileRequest;
+    const result =
+      payload === undefined
+        ? await this.visualize(filePath, request.target.renderId)
+        : await this.visualize(filePath, request.target.renderId, { payload });
 
     if (!this.isCurrentRender(request)) {
-      return this.outcomeFor(request);
+      return { kind: this.outcomeFor(request) };
     }
 
     // Check if visualization succeeded
@@ -488,22 +713,48 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
       // Error occurred - already reported to ErrorManager
       // ErrorManager listener will trigger showErrorPanel()
       this.vsCodeLogger.warn('Visualization failed - errors reported to ErrorManager');
-      return 'failed';
+      return { kind: 'failed' };
     }
 
     // Display the successful visualization
-    const painted = await this.displayVisualization(
-      result,
-      host,
-      request.target,
-      request,
-      pluginsReactBuildUri
-    );
+    let painted: boolean;
+    try {
+      painted = await this.displayVisualization(
+        result,
+        host,
+        request.target,
+        request,
+        pluginsReactBuildUri
+      );
+    } catch (error) {
+      if (!this.isCurrentRender(request) || this.currentHost !== host) {
+        return { kind: this.outcomeFor(request) };
+      }
+      this.transition({ kind: 'paintFailed' });
+      this.vsCodeLogger.error(`Failed to display visualization (${getSafeErrorName(error)}).`);
+      try {
+        this.showErrorPanel({
+          category: ErrorCategory.Rendering,
+          message: 'Unable to display the visualization.',
+          pluginId: result.plugin.metadata.id,
+          context: { phase: 'display', renderId: request.target.renderId },
+        });
+      } catch (fallbackError) {
+        this.vsCodeLogger.error(
+          `Failed to display error panel (${getSafeErrorName(fallbackError)}).`
+        );
+      }
+      return { kind: 'failed' };
+    }
     if (!painted) {
-      return this.outcomeFor(request);
+      return { kind: this.outcomeFor(request) };
     }
     this.vsCodeLogger.success('Visualization displayed successfully');
-    return 'success';
+    return {
+      kind: 'painted',
+      pluginId: result.plugin.metadata.id,
+      payloadOutcome: result.payloadOutcome,
+    };
   }
 
   /**
@@ -726,7 +977,7 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     updateToken: unknown
   ):
     | { ok: true; pluginId: string; claimedCallerId: string; updateToken: string }
-    | { ok: false; code: 'cancelled' | 'stale_render' | 'unauthorized' } {
+    | { ok: false; code: 'cancelled' | 'stale_render' | 'unauthorized' | 'update_unsupported' } {
     if (this.disposed) {
       return { ok: false, code: 'cancelled' };
     }
@@ -739,7 +990,10 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
       return { ok: false, code: 'unauthorized' };
     }
 
-    const target = ticket.target as Extract<RenderTarget, { kind: 'payload' }>;
+    const { target } = ticket;
+    if (target.kind === 'file') {
+      return { ok: false, code: 'update_unsupported' };
+    }
     return {
       ok: true,
       pluginId: target.pluginId,
@@ -857,7 +1111,6 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     if (
       !this.currentTicket ||
       !target ||
-      target.kind !== 'payload' ||
       target.renderId !== renderId ||
       !this.currentHost ||
       this.renderState.kind !== 'pluginContent' ||
@@ -981,7 +1234,15 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     // Pass plugin-declared trusted sources to webview for CSP directive generation
     // Used by plugins that need external CDN resources (e.g., flow/object plugins load Mermaid from cdn.jsdelivr.net)
     // WebviewHost validates and adds these to the Content-Security-Policy header
-    const trustedSources = this.getTrustedSourcesForTarget(metadata, target);
+    // Caller data gets the payload CSP wherever it draws. A file drawn alone keeps the file CSP.
+    const drawsPayload =
+      target.kind === 'payload' ||
+      ('payloadOutcome' in result && result.payloadOutcome?.status === 'applied');
+    const trustedSources = this.readTrustedSources(
+      metadata,
+      drawsPayload ? 'payloadTrustedSources' : 'trustedSources',
+      target.kind
+    );
 
     const context: PluginDataResponse['context'] =
       target.kind === 'file'
@@ -1043,11 +1304,18 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
       const extensionUri = this.extensionUriVSCode;
       if (extensionUri) {
         const triggerFilePath = target.filePath;
-        this.vizWatcher.watch(activeVizPaths, () =>
-          this.visualizeAndRender(vscode.Uri.file(triggerFilePath), extensionUri).then(
-            () => undefined
-          )
-        );
+        // The watcher's event names no path, so a render with dependent files always redraws.
+        const watchesOnlyTheFile = activeVizPaths.length === 1;
+        this.vizWatcher.watch(activeVizPaths, async () => {
+          if (watchesOnlyTheFile) {
+            const onDisk = (await this.fileSystem.readFile(triggerFilePath)).data;
+            if (onDisk !== undefined && (await this.isParsedText(triggerFilePath, onDisk))) {
+              this.vsCodeLogger.debug('Skipped a refresh: the file still holds the parsed text');
+              return;
+            }
+          }
+          await this.visualizeAndRender(vscode.Uri.file(triggerFilePath), extensionUri);
+        });
       }
     }
 
@@ -1112,15 +1380,15 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
     return html;
   }
 
-  private getTrustedSourcesForTarget(
+  private readTrustedSources(
     metadata: {
       id: string;
       trustedSources?: TrustedSources;
       payloadTrustedSources?: TrustedSources;
     },
-    target: RenderTarget
+    fieldName: 'trustedSources' | 'payloadTrustedSources',
+    sourceKind: RenderTarget['kind']
   ): TrustedSources | undefined {
-    const fieldName = target.kind === 'payload' ? 'payloadTrustedSources' : 'trustedSources';
     const sources = metadata[fieldName];
     if (!sources) {
       return undefined;
@@ -1164,7 +1432,7 @@ export class VSCodeVisualizationEngine extends VisualizationEngine {
       );
       this.telemetry.sendEvent(TRUSTED_SOURCES_INVALID_METADATA_EVENT, {
         pluginId: metadata.id,
-        sourceKind: target.kind,
+        sourceKind,
         fieldName,
       });
       return undefined;

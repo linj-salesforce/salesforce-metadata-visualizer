@@ -82,6 +82,9 @@ vscode/
   Saving redraws the view only with `autoLoadVisualization` on. A test that saves gets its file rolled back.
 - **The payload API** (`sf.metadata.viz.showVisualizerData` / `updateVisualizerData`) is driven through
   `probe.execute`. The payload-only plugin `flowintent` is switched on in the baseline settings.
+- **The File render with a payload** (`showVisualizerData` with a `filePath`) is also driven through `probe.execute`
+  (`specs/file-payload-render.e2e.ts`). Hostile payloads go in as JSON (`JSON.parse` keeps an own `__proto__` key).
+  Published plugins have no `parseContentWithFile` yet, so it covers the refusals, `unsaved_changes` and `file_payload_unsupported`.
 - **Context menus.** macOS draws them natively (not in the DOM). There the lane holds the menu VS Code builds and picks the item by label. Linux and Windows click the DOM menu (`.monaco-menu`).
 - **No silent errors.** Same gate as the web lane. What counts: a crash, any error from the webview's
   origins, and any error with no url (code run in the page). The workbench's own console

@@ -762,6 +762,16 @@ describe('PluginManager', () => {
       expect(pluginManager.findVisualizerPluginForFile('anything.json')).toBeUndefined();
       expect(plugin.canHandle).not.toHaveBeenCalled();
     });
+
+    it('keeps a file plugin with parseContentWithFile a file plugin that is not payload capable', async () => {
+      const plugin = createMockPlugin('flow', 'Flow', ['.flow-meta.xml']);
+      plugin.parser.parseContentWithFile = jest.fn();
+      (pluginsModule.getAllVisualizers as jest.Mock).mockReturnValue([plugin]);
+
+      expect(await pluginManager.loadPlugins()).toBe(1);
+      expect(pluginManager.findVisualizerPluginForFile('Route.flow-meta.xml')).toBeDefined();
+      expect(pluginManager.getPluginStatus('flow')).toMatchObject({ payloadCapable: false });
+    });
   });
 
   describe('registerVisualizer', () => {

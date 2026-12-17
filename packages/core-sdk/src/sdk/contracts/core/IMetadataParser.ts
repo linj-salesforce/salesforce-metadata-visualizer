@@ -57,6 +57,29 @@ export interface IMetadataParser<TData> {
   validate?(data: TData): ValidationResult;
 
   /**
+   * Combine an in-memory payload with a parsed file. Called only for a File render
+   * that a host sent with a payload.
+   *
+   * Return the data to draw. The plugin decides how the payload and the file
+   * combine. Return a new value and leave `file` unchanged.
+   *
+   * Throw to reject the payload. The file then draws without it, as it does when
+   * this hook is missing or returns `null` or `undefined`. The framework does not
+   * run {@link validate} on the returned value. Call it here if the result needs
+   * it. The payload lasts one parse. Any later parse of the file draws it alone.
+   *
+   * Labels ({@link extractMetadataInfo}), vibe edit's selectable nodes and the
+   * render's `validation` result all come from `file`, not from the returned value.
+   *
+   * Runs in the host process, with no timeout. Check the shape of `raw` before use.
+   *
+   * @param raw - The payload from the host (shape defined and checked by the plugin)
+   * @param file - Data returned by `parse()` for the file being drawn
+   * @returns The data to draw (or a promise of it)
+   */
+  parseContentWithFile?(raw: unknown, file: TData): Promise<TData> | TData;
+
+  /**
    * Get visualization-dependent file paths
    *
    * Optional hook that returns additional file paths whose changes should trigger
